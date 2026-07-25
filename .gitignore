@@ -1,0 +1,90 @@
+# ===========================
+# Maven
+# ===========================
+target/
+!.mvn/wrapper/maven-wrapper.jar
+
+# Maven Wrapper
+.mvn/wrapper/maven-wrapper.properties
+# Don't ignore the wrapper scripts
+# mvnw
+# mvnw.cmd
+
+# ===========================
+# Java
+# ===========================
+*.class
+*.log
+hs_err_pid*
+replay_pid*
+
+# ===========================
+# IntelliJ IDEA
+# ===========================
+.idea/
+*.iml
+out/
+
+# If you want to share code styles/run configs,
+# ignore everything except selected files instead.
+
+# ===========================
+# VS Code
+# ===========================
+.vscode/
+
+# ===========================
+# Eclipse
+# ===========================
+.project
+.classpath
+.settings/
+.factorypath
+.apt_generated/
+.springBeans
+.sts4-cache/
+
+# ===========================
+# NetBeans
+# ===========================
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+
+# ===========================
+# Gradle (if someone imports as Gradle)
+# ===========================
+.gradle/
+build/
+
+# ===========================
+# Kotlin
+# ===========================
+.kotlin/
+
+# ===========================
+# OS Files
+# ===========================
+.DS_Store
+Thumbs.db
+
+# ===========================
+# Environment
+# ===========================
+.env
+.env.*
+!.env.example
+
+# ===========================
+# Logs
+# ===========================
+logs/
+*.log
+
+# ===========================
+# Temporary files
+# ===========================
+*.tmp
+*.swp
