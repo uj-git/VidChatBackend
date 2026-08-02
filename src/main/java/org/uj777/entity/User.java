@@ -28,16 +28,16 @@ public class User {
     @Column(name = "phone_number", unique = true, nullable = false, length = 15)
     private String phoneNumber;
 
-    @Column(nullable = false, unique = true, length = 100)
+    @Column(unique = true, length = 100)
     private String email;
 
-    @Column(nullable = false, unique = true, length = 30)
+    @Column(name = "user_name", nullable = false, unique = true, length = 30)
     private String username;
 
-    @Column(nullable = false, length = 50)
+    @Column(nullable = false, length = 100)
     private String password;
 
-    @Column(nullable = false, length = 50)
+    @Column(name = "display_name", length = 50)
     private String displayName;
 
     @CreationTimestamp

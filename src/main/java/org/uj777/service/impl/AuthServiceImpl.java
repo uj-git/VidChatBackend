@@ -44,14 +44,15 @@ public class AuthServiceImpl implements AuthService {
         if (userRepository.existsByUsername(registerUserRequest.username())) {
             throw new IllegalArgumentException("Username already taken");
         }
+
         User user = User.builder()
                 .phoneNumber(registerUserRequest.phoneNumber())
+                .username(registerUserRequest.username())
                 .password(passwordEncoder.encode(registerUserRequest.password()))
                 .build();
 
         User saved = userRepository.save(user);
         String jwtAuthToken = jwtUtil.generateToken(saved.getId(), saved.getPhoneNumber());
-
         return new AuthResponse(jwtAuthToken, saved.getId(), saved.getPhoneNumber(), false);
     }
 }
