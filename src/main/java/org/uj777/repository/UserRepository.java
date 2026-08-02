@@ -1,0 +1,14 @@
+package org.uj777.repository;
+
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.uj777.entity.User;
+
+import java.util.Optional;
+
+public interface UserRepository extends JpaRepository<User, Long> {
+    Optional<User> findByPhoneNumber(String phoneNumber);
+    Optional<User> findByUsername(String userName);
+    boolean existsByPhoneNumber(String phoneNumber);
+    boolean existsByUsername(String username);
+    boolean existsByEmail(String email);
+}
