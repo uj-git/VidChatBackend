@@ -23,18 +23,12 @@ public class UserServiceImpl implements UserService {
     public UserProfileResponse updateProfile(String phoneNumber, UpdateProfileRequest request) {
         User user = findUserOrThrow(phoneNumber);
 
-        if (request.username() != null && !request.username().equals(user.getUsername())
-                && userRepository.existsByUsername(request.username())) {
-            throw new IllegalArgumentException("Username already taken");
-        }
         if (!request.email().equals(user.getEmail()) && userRepository.existsByEmail(request.email())) {
             throw new IllegalArgumentException("Email already in use");
         }
 
         user.setEmail(request.email());
-        user.setUsername(request.username());
         user.setDisplayName(request.displayName());
-
         return toResponse(userRepository.save(user));
     }
 
