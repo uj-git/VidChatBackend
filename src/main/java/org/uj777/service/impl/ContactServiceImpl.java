@@ -1,0 +1,96 @@
+package org.uj777.service.impl;
+
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.uj777.dto.contact.AddContactRequest;
+import org.uj777.dto.contact.ContactResponse;
+import org.uj777.entity.Contact;
+import org.uj777.entity.User;
+import org.uj777.repository.ContactRepository;
+import org.uj777.repository.UserRepository;
+import org.uj777.service.ContactService;
+
+import java.util.List;
+
+@Service
+@RequiredArgsConstructor
+public class ContactServiceImpl implements ContactService {
+
+    private final ContactRepository contactRepository;
+    private final UserRepository userRepository;
+
+    @Override
+    public ContactResponse addContact(String ownerPhoneNumber, AddContactRequest request) {
+        User owner = userRepository.findByPhoneNumber(ownerPhoneNumber)
+                .orElseThrow(() -> new IllegalArgumentException("Owner not found"));
+
+        User contactUser = userRepository.findByUsername(request.identifier())
+                .or(() -> userRepository.findByPhoneNumber(request.identifier()))
+                .or(() -> userRepository.findByEmail(request.identifier()))
+                .orElseThrow(() -> new IllegalArgumentException("No user found with that username, phone number. or email"));
+
+        if(owner.getId().equals(contactUser.getId())) {
+            throw new IllegalArgumentException("You cannot add yourself as a contact");
+        }
+
+        if(contactRepository.existsOwnerByContactUserId(owner.getId(), contactUser.getId())) {
+            throw new IllegalArgumentException("This user is already in your contacts");
+        }
+
+        Contact contact = Contact.builder()
+                .owner(owner)
+                .contactUser(contactUser)
+                .build();
+
+        return toResponse(contactRepository.save(contact));
+    }
+
+    @Override
+    public List<ContactResponse> getContacts(String ownerPhoneNumber) {
+        User owner = userRepository.findByPhoneNumber(ownerPhoneNumber)
+                .orElseThrow(() -> new IllegalArgumentException("Owner not found"));
+        return contactRepository.findByOwnerId(owner.getId())
+                .stream()
+                .map(this::toResponse)
+                .toList();
+    }
+
+    @Override
+    public void removeContact(String ownerPhoneNumber, Long contactId) {
+        Contact contact = findOwnedContactOrThrow(ownerPhoneNumber, contactId);
+        contactRepository.delete(contact);
+    }
+
+    @Override
+    public ContactResponse toggleFavorite(String ownerPhoneNumber, Long contactId) {
+        Contact contact = findOwnedContactOrThrow(ownerPhoneNumber, contactId);
+        contact.setFavorite(!contact.getFavorite());
+        return toResponse(contactRepository.save(contact));
+    }
+
+    @Override
+    public ContactResponse toggleBlock(String ownerPhoneNumber, Long contactId) {
+        Contact contact = findOwnedContactOrThrow(ownerPhoneNumber, contactId);
+        contact.setBlocked(!contact.getBlocked());
+        return toResponse(contactRepository.save(contact));
+    }
+
+    private Contact findOwnedContactOrThrow(String ownerPhoneNumber, Long contactId) {
+        Contact contact = contactRepository.findById(contactId)
+                .orElseThrow(() -> new IllegalArgumentException("Contact not found"));
+
+        if (!contact.getOwner().getPhoneNumber().equals(ownerPhoneNumber)) {
+            throw new IllegalArgumentException("This contact does not belong to you");
+        }
+        return contact;
+    }
+
+    private ContactResponse toResponse(Contact contact) {
+        User u = contact.getContactUser();
+        return new ContactResponse(
+                contact.getId(), u.getId(), u.getUsername(), u.getDisplayName(),
+                u.getPhoneNumber(), contact.getNickname(), contact.getBlocked(),
+                contact.getFavorite(), contact.getCreatedAt()
+        );
+    }
+}
