@@ -33,7 +33,7 @@ public class ContactServiceImpl implements ContactService {
             throw new IllegalArgumentException("You cannot add yourself as a contact");
         }
 
-        if(contactRepository.existsOwnerByContactUserId(owner.getId(), contactUser.getId())) {
+        if(contactRepository.existsByOwnerIdAndContactUserId(owner.getId(), contactUser.getId())) {
             throw new IllegalArgumentException("This user is already in your contacts");
         }
 
