@@ -32,6 +32,13 @@ public class UserServiceImpl implements UserService {
         return toResponse(userRepository.save(user));
     }
 
+    @Override
+    public void updateDeviceToken(String phoneNumber, String deviceToken) {
+        User user = findUserOrThrow(phoneNumber);
+        user.setDeviceToken(deviceToken);
+        userRepository.save(user);
+    }
+
     private User findUserOrThrow(String phoneNumber) {
         return userRepository.findByPhoneNumber(phoneNumber)
                 .orElseThrow(() -> new IllegalArgumentException("User not found"));

@@ -40,6 +40,9 @@ public class User {
     @Column(name = "display_name", length = 50)
     private String displayName;
 
+    @Column(name = "device_token")
+    private String deviceToken;
+
     @CreationTimestamp
     private LocalDateTime createdAt;
 }

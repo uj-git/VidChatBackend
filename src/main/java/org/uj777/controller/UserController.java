@@ -5,6 +5,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
+import org.uj777.dto.user.DeviceTokenRequest;
 import org.uj777.dto.user.UpdateProfileRequest;
 import org.uj777.dto.user.UserProfileResponse;
 import org.uj777.service.UserService;
@@ -25,5 +26,13 @@ public class UserController {
             Authentication authentication,
             @Valid @RequestBody UpdateProfileRequest request) {
         return ResponseEntity.ok(userService.updateProfile(authentication.getName(), request));
+    }
+
+    @PutMapping("/me/device-token")
+    public ResponseEntity<Void> updateDeviceToken(
+            Authentication authentication,
+            @Valid @RequestBody DeviceTokenRequest request) {
+        userService.updateDeviceToken(authentication.getName(), request.deviceToken());
+        return ResponseEntity.noContent().build();
     }
 }

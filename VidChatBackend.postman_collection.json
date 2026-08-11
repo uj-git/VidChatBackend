@@ -1,0 +1,319 @@
+{
+    "info": {
+        "_postman_id": "d4e2c8a1-7b3f-4e9a-8c5d-2f1a6b9e0c11",
+        "name": "VidChatBackend",
+        "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+    },
+    "item": [
+        {
+            "name": "Auth",
+            "item": [
+                {
+                    "name": "Register",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "(function () {",
+                                    "    const data = pm.response.json();",
+                                    "    if (data.token) {",
+                                    "        pm.environment.set(\"token\", data.token);",
+                                    "        pm.environment.set(\"phoneNumber\", data.phoneNumber);",
+                                    "    }",
+                                    "})();"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            { "key": "Content-Type", "value": "application/json" }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"phoneNumber\": \"+911234567890\",\n    \"username\": \"testuser1\",\n    \"password\": \"Passw0rd!\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/auth/register",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["auth", "register"]
+                        }
+                    }
+                },
+                {
+                    "name": "Login",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "(function () {",
+                                    "    const data = pm.response.json();",
+                                    "    if (data.token) {",
+                                    "        pm.environment.set(\"token\", data.token);",
+                                    "        pm.environment.set(\"phoneNumber\", data.phoneNumber);",
+                                    "    }",
+                                    "})();"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            { "key": "Content-Type", "value": "application/json" }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"identifier\": \"testuser1\",\n    \"password\": \"Passw0rd!\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/auth/login",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["auth", "login"]
+                        }
+                    }
+                }
+            ]
+        },
+        {
+            "name": "User",
+            "item": [
+                {
+                    "name": "Get My Profile",
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/users/me",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["users", "me"]
+                        }
+                    }
+                },
+                {
+                    "name": "Update My Profile",
+                    "request": {
+                        "method": "PUT",
+                        "header": [
+                            { "key": "Content-Type", "value": "application/json" }
+                        ],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"email\": \"test@example.com\",\n    \"displayName\": \"Test User\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/users/me",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["users", "me"]
+                        }
+                    }
+                },
+                {
+                    "name": "Update Device Token",
+                    "request": {
+                        "method": "PUT",
+                        "header": [
+                            { "key": "Content-Type", "value": "application/json" }
+                        ],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"deviceToken\": \"fake-fcm-token\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/users/me/device-token",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["users", "me", "device-token"]
+                        }
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Contact",
+            "item": [
+                {
+                    "name": "Add Contact",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "(function () {",
+                                    "    const data = pm.response.json();",
+                                    "    if (data.contactId) {",
+                                    "        pm.environment.set(\"contactId\", data.contactId);",
+                                    "    }",
+                                    "})();"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            { "key": "Content-Type", "value": "application/json" }
+                        ],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"identifier\": \"{{peerPhoneNumber}}\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/contacts",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["contacts"]
+                        }
+                    }
+                },
+                {
+                    "name": "List Contacts",
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/contacts",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["contacts"]
+                        }
+                    }
+                },
+                {
+                    "name": "Toggle Favorite",
+                    "request": {
+                        "method": "PATCH",
+                        "header": [],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/contacts/{{contactId}}/favourite",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["contacts", "{{contactId}}", "favourite"]
+                        }
+                    }
+                },
+                {
+                    "name": "Toggle Block",
+                    "request": {
+                        "method": "PATCH",
+                        "header": [],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/contacts/{{contactId}}/block",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["contacts", "{{contactId}}", "block"]
+                        }
+                    }
+                },
+                {
+                    "name": "Remove Contact",
+                    "request": {
+                        "method": "DELETE",
+                        "header": [],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/contacts/{{contactId}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["contacts", "{{contactId}}"]
+                        }
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Message",
+            "item": [
+                {
+                    "name": "Get Conversation History",
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/messages/{{peerPhoneNumber}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["messages", "{{peerPhoneNumber}}"]
+                        }
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Call",
+            "item": [
+                {
+                    "name": "Get ICE Servers",
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/calls/ice-servers",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["calls", "ice-servers"]
+                        }
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Presence",
+            "item": [
+                {
+                    "name": "Get Presence",
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/presence/{{peerPhoneNumber}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["presence", "{{peerPhoneNumber}}"]
+                        }
+                    }
+                }
+            ]
+        }
+    ]
+}
