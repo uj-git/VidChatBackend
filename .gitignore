@@ -88,3 +88,8 @@ logs/
 # ===========================
 *.tmp
 *.swp
+# ===========================
+# Local tooling
+# ===========================
+# IDE MCP bridge config; the port is per-machine/per-session
+.mcp.json

@@ -1,0 +1,17 @@
+{
+  "name": "vidchat-e2e",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "rest": "node rest.test.mjs",
+    "ws": "node ws.test.mjs",
+    "newman": "newman run ../VidChatBackend.postman_collection.json -e ../VidChat_Local.postman_environment.json",
+    "all": "node rest.test.mjs && node ws.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "newman": "^6.2.1"
+  }
+}

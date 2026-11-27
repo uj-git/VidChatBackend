@@ -1,0 +1,455 @@
+// WebSocket end-to-end suite: chat, receipts, typing, presence, reconnect, and call signaling,
+// using real concurrent clients against /ws/chat?token=...
+import { randomUUID } from 'node:crypto';
+import {
+  http, registerAndLogin, connect, handshakeStatus, redisPresence, sleep,
+  createRecorder, pass, fail, partial, check,
+} from './lib.mjs';
+
+const { test, save } = createRecorder('ws');
+const SETTLE = 400; // let afterConnectionEstablished/Closed finish server-side
+
+const A = await registerAndLogin('wsa');
+const B = await registerAndLogin('wsb');
+const C = await registerAndLogin('wsc');
+
+const is = (type, extra = {}) => (m) => m.type === type && Object.entries(extra).every(([k, v]) => m[k] === v);
+const history = async (self, peer) =>
+  (await http('GET', `/messages/${encodeURIComponent(peer.phoneNumber)}`, { token: self.token })).json ?? [];
+const restPresence = async (viewer, phone) =>
+  (await http('GET', `/presence/${encodeURIComponent(phone)}`, { token: viewer.token })).json;
+const fmt = (m) => (m ? JSON.stringify({ type: m.type, from: m.senderPhoneNumber, to: m.recipientPhoneNumber, id: m.id, callId: m.callId, payload: m.payload }) : 'nothing');
+
+// ---------- Handshake ----------
+
+await test('WS handshake: no token / bad token rejected (negative)', async () => {
+  const none = await handshakeStatus('');
+  const bad = await handshakeStatus('?token=garbage');
+  return check(none === 401 && bad === 401, `no token -> ${none}; bad token -> ${bad}`);
+});
+
+await test('WS handshake: valid token accepted', async () => {
+  const s = await connect('A', A.token);
+  await s.close();
+  return pass('101 Switching Protocols');
+});
+
+// ---------- Chat ----------
+
+let liveMsgId;
+await test('CHAT A->B live: B receives, A gets DELIVERED, persisted', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'hello B (live)', senderPhoneNumber: '+910000000001' });
+  const got = await b.waitFor(is('CHAT', { payload: 'hello B (live)' }));
+  const ack = await a.waitFor(is('DELIVERED'));
+  liveMsgId = got?.id;
+  const hist = await history(A, B);
+  const stored = hist.find((m) => m.id === got?.id);
+  await a.close(); await b.close();
+  const ok = got && got.senderPhoneNumber === A.phoneNumber && ack?.id === got.id && stored?.status === 'DELIVERED';
+  return check(ok,
+    `B got ${fmt(got)}; A got ${fmt(ack)}; Mongo status=${stored?.status}`,
+    got?.senderPhoneNumber === A.phoneNumber ? 'Spoofed senderPhoneNumber in the payload was overwritten by the server (correct)' : 'SENDER SPOOFING POSSIBLE');
+});
+
+await test('GET /messages/{peer} is symmetric and scoped to participants', async () => {
+  const fromA = await history(A, B);
+  const fromB = await history(B, A);
+  const fromC = await history(C, B); // C is not part of A<->B
+  return check(fromA.some((m) => m.id === liveMsgId) && fromB.some((m) => m.id === liveMsgId) && !fromC.some((m) => m.id === liveMsgId),
+    `A sees ${fromA.length}, B sees ${fromB.length}, C(/messages/B) sees ${fromC.length} of A<->B`);
+});
+
+await test('CHAT to offline B: saved, then behaviour on B reconnect', async () => {
+  const a = await connect('A', A.token);
+  await sleep(SETTLE);
+  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'while you were away' });
+  const noAck = await a.expectNone(is('DELIVERED'), 1200);
+  const before = (await history(A, B)).find((m) => m.payload === 'while you were away');
+  const b = await connect('B', B.token);
+  const pushed = await b.waitFor(is('CHAT', { payload: 'while you were away' }), 2000);
+  const lateAck = await a.waitFor(is('DELIVERED'), 1000);
+  const after = (await history(B, A)).find((m) => m.payload === 'while you were away');
+  await a.close(); await b.close();
+  if (!before) return fail('Message to offline user was not persisted');
+  const evidence = `no DELIVERED to A while offline=${noAck}; stored status=${before.status}; on B reconnect: pushed=${!!pushed}, late DELIVERED to A=${!!lateAck}, status after=${after?.status}; B can fetch it via GET /messages=${!!after}`;
+  if (pushed && lateAck) return pass(evidence);
+  return partial(evidence,
+    'Persisted correctly, but nothing happens on reconnect: no replay of pending messages, no DELIVERED to the sender, status stays SENT forever. The client must poll GET /messages (which has no "since"/unread filter).');
+});
+
+await test('TYPING relay A->B (not persisted)', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  const countBefore = (await history(A, B)).length;
+  a.send({ type: 'TYPING', recipientPhoneNumber: B.phoneNumber, payload: 'true' });
+  const got = await b.waitFor(is('TYPING'));
+  await sleep(200);
+  const countAfter = (await history(A, B)).length;
+  await a.close(); await b.close();
+  return check(got?.senderPhoneNumber === A.phoneNumber && countAfter === countBefore,
+    `B got ${fmt(got)}; history count ${countBefore} -> ${countAfter}`);
+});
+
+await test('SEEN from B reaches A, status -> SEEN', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'please read' });
+  const msg = await b.waitFor(is('CHAT', { payload: 'please read' }));
+  // recipientPhoneNumber deliberately wrong (C): server should route to the stored sender, not trust this
+  b.send({ type: 'SEEN', id: msg.id, recipientPhoneNumber: C.phoneNumber });
+  const seen = await a.waitFor(is('SEEN', { id: msg.id }));
+  const stored = (await history(A, B)).find((m) => m.id === msg.id);
+  await a.close(); await b.close();
+  return check(seen?.senderPhoneNumber === B.phoneNumber && stored?.status === 'SEEN',
+    `A got ${fmt(seen)}; Mongo status=${stored?.status}`, 'Routed to the stored sender even though the client named C as recipient');
+});
+
+await test('SEEN by non-recipient is rejected (sender itself, and third party C)', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  const c = await connect('C', C.token);
+  await sleep(SETTLE);
+  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'not for C' });
+  const msg = await b.waitFor(is('CHAT', { payload: 'not for C' }));
+  await a.waitFor(is('DELIVERED'));
+  c.send({ type: 'SEEN', id: msg.id, recipientPhoneNumber: A.phoneNumber });
+  a.send({ type: 'SEEN', id: msg.id, recipientPhoneNumber: B.phoneNumber });
+  c.send({ type: 'SEEN', id: 'does-not-exist', recipientPhoneNumber: A.phoneNumber });
+  const noAckToA = await a.expectNone(is('SEEN'), 1200);
+  const stored = (await history(A, B)).find((m) => m.id === msg.id);
+  // the sessions must survive the rejected frames
+  c.send({ type: 'TYPING', recipientPhoneNumber: A.phoneNumber });
+  const cStillAlive = !!(await a.waitFor(is('TYPING', { senderPhoneNumber: C.phoneNumber })));
+  await a.close(); await b.close(); await c.close();
+  return check(noAckToA && stored?.status === 'DELIVERED' && cStillAlive,
+    `no SEEN reached A=${noAckToA}; status stayed ${stored?.status}; sockets alive after rejection=${cStillAlive}`,
+    'Rejection is silent: the client gets no error frame back');
+});
+
+await test('DELIVERED sent by a client is ignored (negative)', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  b.send({ type: 'DELIVERED', id: liveMsgId, recipientPhoneNumber: A.phoneNumber });
+  const none = await a.expectNone(is('DELIVERED'), 1000);
+  await a.close(); await b.close();
+  return check(none, `forged DELIVERED reached A=${!none}`);
+});
+
+await test('Malformed frames do not kill the socket', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  a.ws.send('not json');
+  a.send({ type: 'NOT_A_TYPE', recipientPhoneNumber: B.phoneNumber });
+  a.send({ type: 'CHAT' }); // missing recipient
+  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'still alive' });
+  const got = await b.waitFor(is('CHAT', { payload: 'still alive' }));
+  await a.close(); await b.close();
+  return check(!!got && !a.closed, `follow-up CHAT delivered=${!!got}`);
+});
+
+await test('CHAT to a non-existent phone number', async () => {
+  const a = await connect('A', A.token);
+  await sleep(SETTLE);
+  a.send({ type: 'CHAT', recipientPhoneNumber: '+910000000999', payload: 'into the void' });
+  await sleep(600);
+  const hist = (await http('GET', `/messages/${encodeURIComponent('+910000000999')}`, { token: A.token })).json ?? [];
+  await a.close();
+  return hist.length > 0
+    ? partial(`message persisted to unregistered recipient (${hist.length} stored)`, 'No recipient validation: arbitrary numbers accumulate documents in Mongo and trigger push lookups')
+    : pass('not persisted');
+});
+
+await test('CHAT with empty / huge payload', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber });
+  const empty = await b.waitFor(is('CHAT'), 1500);
+  const big = 'x'.repeat(200_000);
+  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: big });
+  const gotBig = await b.waitFor((m) => m.type === 'CHAT' && m.payload?.length === big.length, 2000);
+  await sleep(200);
+  const aAlive = !a.closed;
+  await a.close(); await b.close();
+  const notes = [];
+  if (empty) notes.push('a CHAT with null payload is accepted, persisted and delivered (no content validation)');
+  if (!gotBig) notes.push(`200 KB payload not delivered; A socket ${aAlive ? 'open' : 'closed by server'} (default text buffer limit, no client-visible error)`);
+  return notes.length ? partial(`null payload delivered=${!!empty}; 200KB delivered=${!!gotBig}`, notes.join('; ')) : pass('validated');
+});
+
+// ---------- Presence ----------
+
+await test('Presence online/offline in Redis', async () => {
+  const before = await redisPresence(A.phoneNumber);
+  const a = await connect('A', A.token);
+  await sleep(SETTLE);
+  const during = await redisPresence(A.phoneNumber);
+  const restDuring = await restPresence(B, A.phoneNumber);
+  await a.close();
+  await sleep(SETTLE);
+  const after = await redisPresence(A.phoneNumber);
+  const restAfter = await restPresence(B, A.phoneNumber);
+  const redisOk = during.source === 'redis'
+    ? during.online === true && after.online === false && !!after.lastSeen
+    : null;
+  const restOk = restDuring?.online === true && restAfter?.online === false && !!restAfter?.lastSeenAt;
+  const evidence = `${during.source}: online during=${during.online}, after=${after.online}, lastseen=${after.lastSeen}; REST: during=${restDuring?.online}, after=${restAfter?.online}, lastSeenAt=${restAfter?.lastSeenAt}`;
+  if (redisOk === null) return restOk ? partial(evidence, 'Redis not reachable directly; verified through GET /presence only') : fail(evidence);
+  return check(redisOk && restOk, evidence, 'Online key has no TTL: if the server crashes or is killed, users stay "online" forever');
+});
+
+// ---------- Reconnect ----------
+
+await test('Reconnect: A connects twice, OLD socket closes -> A still reachable/online?', async () => {
+  const b = await connect('B', B.token);
+  const a1 = await connect('A1', A.token);
+  await sleep(SETTLE);
+  const a2 = await connect('A2', A.token);
+  await sleep(SETTLE);
+
+  b.send({ type: 'CHAT', recipientPhoneNumber: A.phoneNumber, payload: 'both open' });
+  const toNew = await a2.waitFor(is('CHAT', { payload: 'both open' }), 1500);
+  const toOld = await a1.waitFor(is('CHAT', { payload: 'both open' }), 300);
+
+  await a1.close();
+  await sleep(SETTLE);
+  const presence = await redisPresence(A.phoneNumber);
+  const rest = await restPresence(B, A.phoneNumber);
+  b.send({ type: 'CHAT', recipientPhoneNumber: A.phoneNumber, payload: 'after old closed' });
+  const afterClose = await a2.waitFor(is('CHAT', { payload: 'after old closed' }), 1500);
+  const bAck = await b.waitFor(is('DELIVERED'), 800);
+  const stored = (await history(B, A)).find((m) => m.payload === 'after old closed');
+  const a2Open = !a2.closed;
+  await a2.close(); await b.close();
+
+  const evidence = `while both open: new socket got msg=${!!toNew}, old got msg=${!!toOld}. After closing OLD: new socket still open=${a2Open}, received B's msg=${!!afterClose}, B got DELIVERED=${!!bAck}, stored status=${stored?.status}, Redis online=${presence.online}, REST online=${rest?.online}`;
+  if (afterClose && rest?.online) return pass(evidence);
+  return fail(evidence,
+    'Closing the old socket runs afterConnectionClosed, which removes the registry entry by phone number (not by session) and deletes the presence key, so the live new socket is orphaned: A looks offline and silently stops receiving messages/calls until it reconnects again.');
+});
+
+// ---------- Calls ----------
+
+await test('Call happy path: REQUEST -> ACCEPT -> OFFER/ANSWER/ICE -> END', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  const callId = randomUUID();
+  const steps = [];
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: B.phoneNumber, callId, payload: 'video' });
+  const ring = await b.waitFor(is('CALL_REQUEST', { callId })); steps.push(`ring:${!!ring && ring.senderPhoneNumber === A.phoneNumber}`);
+  b.send({ type: 'CALL_ACCEPT', recipientPhoneNumber: A.phoneNumber, callId });
+  const acc = await a.waitFor(is('CALL_ACCEPT', { callId })); steps.push(`accept:${!!acc}`);
+  a.send({ type: 'OFFER', recipientPhoneNumber: B.phoneNumber, callId, payload: 'v=0 sdp-offer' });
+  const off = await b.waitFor(is('OFFER', { callId })); steps.push(`offer:${off?.payload === 'v=0 sdp-offer'}`);
+  b.send({ type: 'ANSWER', recipientPhoneNumber: A.phoneNumber, callId, payload: 'v=0 sdp-answer' });
+  const ans = await a.waitFor(is('ANSWER', { callId })); steps.push(`answer:${ans?.payload === 'v=0 sdp-answer'}`);
+  a.send({ type: 'ICE_CANDIDATE', recipientPhoneNumber: B.phoneNumber, callId, payload: 'cand-a' });
+  b.send({ type: 'ICE_CANDIDATE', recipientPhoneNumber: A.phoneNumber, callId, payload: 'cand-b' });
+  const iceB = await b.waitFor(is('ICE_CANDIDATE', { callId, payload: 'cand-a' }));
+  const iceA = await a.waitFor(is('ICE_CANDIDATE', { callId, payload: 'cand-b' })); steps.push(`ice:${!!iceA && !!iceB}`);
+  a.send({ type: 'CALL_END', recipientPhoneNumber: B.phoneNumber, callId, payload: 'hangup' });
+  const end = await b.waitFor(is('CALL_END', { callId })); steps.push(`end:${!!end}`);
+  b.send({ type: 'ICE_CANDIDATE', recipientPhoneNumber: A.phoneNumber, callId, payload: 'late' });
+  const lateIgnored = await a.expectNone(is('ICE_CANDIDATE', { callId }), 800); steps.push(`post-end signal dropped:${lateIgnored}`);
+  const noChatPersisted = !(await history(A, B)).some((m) => m.type !== 'CHAT');
+  await a.close(); await b.close();
+  return check(steps.every((s) => s.endsWith('true')) && noChatPersisted, steps.join(', ') + `; signaling not persisted=${noChatPersisted}`);
+});
+
+await test('Call signaling requires recipientPhoneNumber even when the server ignores it', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  const callId = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: B.phoneNumber, callId });
+  await b.waitFor(is('CALL_REQUEST', { callId }));
+  b.send({ type: 'CALL_ACCEPT', callId }); // no recipient: the callee is derived from call state anyway
+  const acc = await a.waitFor(is('CALL_ACCEPT', { callId }), 1000);
+  a.send({ type: 'CALL_END', recipientPhoneNumber: B.phoneNumber, callId });
+  await a.close(); await b.close();
+  return acc ? pass('CALL_ACCEPT without recipient accepted')
+    : partial('CALL_ACCEPT without recipientPhoneNumber silently dropped',
+      'The generic "missing recipientPhoneNumber" guard runs before call handlers, so clients must send a field the server then ignores. Protocol quirk, not a security issue.');
+});
+
+await test('Call reject', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  const callId = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: B.phoneNumber, callId });
+  await b.waitFor(is('CALL_REQUEST', { callId }));
+  a.send({ type: 'CALL_ACCEPT', recipientPhoneNumber: B.phoneNumber, callId }); // caller accepting own call
+  const selfAccept = await b.expectNone(is('CALL_ACCEPT', { callId }), 700);
+  b.send({ type: 'CALL_REJECT', recipientPhoneNumber: A.phoneNumber, callId });
+  const rej = await a.waitFor(is('CALL_REJECT', { callId }));
+  a.send({ type: 'OFFER', recipientPhoneNumber: B.phoneNumber, callId, payload: 'sdp' });
+  const offerDropped = await b.expectNone(is('OFFER', { callId }), 700);
+  await a.close(); await b.close();
+  return check(selfAccept && !!rej && offerDropped,
+    `caller self-accept blocked=${selfAccept}; A got CALL_REJECT=${!!rej}; OFFER after reject dropped=${offerDropped}`);
+});
+
+await test('Call to offline callee', async () => {
+  const a = await connect('A', A.token);
+  await sleep(SETTLE);
+  const callId = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: C.phoneNumber, callId });
+  const end = await a.waitFor(is('CALL_END', { callId }));
+  // registry entry must be gone: re-using the callId should be allowed now
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: C.phoneNumber, callId });
+  const end2 = await a.waitFor(is('CALL_END', { callId }));
+  await a.close();
+  return check(end?.payload === 'callee offline' && end?.senderPhoneNumber === C.phoneNumber && !!end2,
+    `A got ${fmt(end)}; call state cleaned (callId reusable)=${!!end2}`,
+    'Push stub fires notifyIncomingCall (check server log). No missed-call record is stored anywhere.');
+});
+
+await test('Mid-call disconnect: other side gets CALL_END, state cleaned', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  const callId = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: B.phoneNumber, callId });
+  await b.waitFor(is('CALL_REQUEST', { callId }));
+  b.send({ type: 'CALL_ACCEPT', recipientPhoneNumber: A.phoneNumber, callId });
+  await a.waitFor(is('CALL_ACCEPT', { callId }));
+  await b.close();
+  const end = await a.waitFor(is('CALL_END', { callId }));
+  // ringing-phase disconnect by the caller
+  const b2 = await connect('B', B.token);
+  await sleep(SETTLE);
+  const callId2 = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: B.phoneNumber, callId: callId2 });
+  await b2.waitFor(is('CALL_REQUEST', { callId: callId2 }));
+  await a.close();
+  const end2 = await b2.waitFor(is('CALL_END', { callId: callId2 }));
+  await b2.close();
+  return check(end?.payload === 'peer disconnected' && !!end2,
+    `active call: A got ${fmt(end)}; ringing call, caller dropped: B got CALL_END=${!!end2}`);
+});
+
+await test('Non-participant cannot inject into a call (negative)', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  const c = await connect('C', C.token);
+  await sleep(SETTLE);
+  const callId = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: B.phoneNumber, callId });
+  await b.waitFor(is('CALL_REQUEST', { callId }));
+  c.send({ type: 'CALL_ACCEPT', recipientPhoneNumber: A.phoneNumber, callId });
+  c.send({ type: 'OFFER', recipientPhoneNumber: B.phoneNumber, callId, payload: 'evil sdp' });
+  c.send({ type: 'CALL_END', recipientPhoneNumber: B.phoneNumber, callId });
+  c.send({ type: 'CALL_REQUEST', recipientPhoneNumber: A.phoneNumber, callId }); // hijack existing callId
+  const aClean = await a.expectNone((m) => m.callId === callId, 900);
+  const bClean = await b.expectNone((m) => m.callId === callId, 300);
+  b.send({ type: 'CALL_ACCEPT', recipientPhoneNumber: A.phoneNumber, callId });
+  const stillWorks = await a.waitFor(is('CALL_ACCEPT', { callId }));
+  a.send({ type: 'CALL_END', recipientPhoneNumber: B.phoneNumber, callId });
+  await a.close(); await b.close(); await c.close();
+  return check(aClean && bClean && !!stillWorks, `nothing from C reached A=${aClean} or B=${bClean}; real call unaffected=${!!stillWorks}`);
+});
+
+await test('Calling yourself (negative)', async () => {
+  const a = await connect('A', A.token);
+  await sleep(SETTLE);
+  const callId = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: A.phoneNumber, callId });
+  const selfRing = await a.waitFor(is('CALL_REQUEST', { callId }), 1000);
+  let selfAccepted = null;
+  if (selfRing) {
+    a.send({ type: 'CALL_ACCEPT', recipientPhoneNumber: A.phoneNumber, callId });
+    selfAccepted = await a.waitFor(is('CALL_ACCEPT', { callId }), 800);
+    a.send({ type: 'CALL_END', recipientPhoneNumber: A.phoneNumber, callId });
+  }
+  await a.close();
+  return selfRing
+    ? fail(`A received its own CALL_REQUEST; self CALL_ACCEPT relayed=${!!selfAccepted}`, 'No caller != callee check: a self-call is registered, rings yourself, and can be accepted')
+    : pass('self call not rung');
+});
+
+await test('Second call while callee is busy (negative)', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  const c = await connect('C', C.token);
+  await sleep(SETTLE);
+  const call1 = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: B.phoneNumber, callId: call1 });
+  await b.waitFor(is('CALL_REQUEST', { callId: call1 }));
+  b.send({ type: 'CALL_ACCEPT', recipientPhoneNumber: A.phoneNumber, callId: call1 });
+  await a.waitFor(is('CALL_ACCEPT', { callId: call1 }));
+
+  const call2 = randomUUID();
+  c.send({ type: 'CALL_REQUEST', recipientPhoneNumber: B.phoneNumber, callId: call2 });
+  const secondRing = await b.waitFor(is('CALL_REQUEST', { callId: call2 }), 1000);
+  const busySignal = await c.waitFor((m) => m.callId === call2 && (m.type === 'CALL_REJECT' || m.type === 'CALL_END'), 500);
+
+  // B drops: does cleanup notify both A (call1) and C (call2)?
+  await b.close();
+  const endA = await a.waitFor(is('CALL_END', { callId: call1 }), 1500);
+  const endC = await c.waitFor(is('CALL_END', { callId: call2 }), 1500);
+  // whichever call was not cleaned up is still in the registry: probe it by trying to relay on it
+  const b2 = await connect('B', B.token);
+  await sleep(SETTLE);
+  let orphan = 'none';
+  for (const [peer, id] of [[a, call1], [c, call2]]) {
+    b2.send({ type: 'ICE_CANDIDATE', recipientPhoneNumber: 'x', callId: id, payload: 'probe' });
+    if (await peer.waitFor(is('ICE_CANDIDATE', { callId: id }), 600)) orphan = id === call1 ? 'call1 (A<->B)' : 'call2 (C->B)';
+  }
+  await a.close(); await b2.close(); await c.close();
+
+  const evidence = `second ring reached busy B=${!!secondRing}; C got busy/reject=${!!busySignal}; after B disconnect: A got CALL_END=${!!endA}, C got CALL_END=${!!endC}; orphaned call still relaying=${orphan}`;
+  if (!secondRing || busySignal) return pass(evidence);
+  return fail(evidence,
+    'No busy check: B can be rung (and accept) multiple calls at once. On disconnect, findActiveCallInvolving().findFirst() cleans only ONE call, leaving the other participant hanging and the call entry leaked in CallRegistry.');
+});
+
+await test('Duplicate callId rejected', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  const callId = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: B.phoneNumber, callId });
+  await b.waitFor(is('CALL_REQUEST', { callId }));
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: B.phoneNumber, callId });
+  const dup = await b.expectNone(is('CALL_REQUEST', { callId }), 800);
+  a.send({ type: 'CALL_END', recipientPhoneNumber: B.phoneNumber, callId });
+  await a.close(); await b.close();
+  return check(dup, `second CALL_REQUEST with same callId suppressed=${dup}`);
+});
+
+// ---------- Blocking ----------
+
+await test('Blocked user messaging / calling the blocker (negative)', async () => {
+  // A blocks B
+  const add = await http('POST', '/contacts', { token: A.token, body: { identifier: B.phoneNumber } });
+  const blk = await http('PATCH', `/contacts/${add.json?.contactId}/block`, { token: A.token });
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  b.send({ type: 'CHAT', recipientPhoneNumber: A.phoneNumber, payload: 'you blocked me?' });
+  const chat = await a.waitFor(is('CHAT', { payload: 'you blocked me?' }), 1200);
+  const persisted = (await history(A, B)).some((m) => m.payload === 'you blocked me?');
+  b.send({ type: 'TYPING', recipientPhoneNumber: A.phoneNumber });
+  const typing = await a.waitFor(is('TYPING', { senderPhoneNumber: B.phoneNumber }), 800);
+  const callId = randomUUID();
+  b.send({ type: 'CALL_REQUEST', recipientPhoneNumber: A.phoneNumber, callId });
+  const ring = await a.waitFor(is('CALL_REQUEST', { callId }), 1200);
+  if (ring) b.send({ type: 'CALL_END', recipientPhoneNumber: A.phoneNumber, callId });
+  const pres = await restPresence(B, A.phoneNumber);
+  await a.close(); await b.close();
+  const evidence = `blocked=${blk.json?.blocked}; B->A CHAT delivered=${!!chat}, persisted=${persisted}; TYPING delivered=${!!typing}; CALL_REQUEST rang A=${!!ring}; B can still see A's presence online=${pres?.online}`;
+  if (!chat && !ring && !typing) return pass(evidence);
+  return fail(evidence, 'The "blocked" flag is stored but never consulted by the WebSocket handler (or presence/history): blocking has no effect.');
+});
+
+save();
+process.exit(0);
