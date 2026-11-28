@@ -1,57 +1,73 @@
-# VidChat — Current State & Known Gotchas
+# VidChat: Current State & Known Gotchas
 
-If you're picking this project up without the conversation history that produced it, read this file fully before writing any code. It tells you what's actually built (vs. planned), and — importantly — a set of bugs that have already happened once and are likely to happen again if you're not specifically watching for them.
+Read this fully before writing code if you're picking the project up without the history that produced it. It says what's actually built (not planned), how to run and test it, and the bug patterns that have bitten this project more than once.
 
-## What's actually implemented and tested, right now
-- **Auth**: `POST /auth/register` (phone + username + password), `POST /auth/login` (phone or username via `identifier` field + password). JWT issued on both.
-- **Profile**: `GET /users/me`, `PUT /users/me` (email + displayName only — username is not editable), `GET /users/{id}` (public lookup, read-only).
-- **Contacts**: `POST /contacts` (add by identifier), `GET /contacts` (list), `PATCH /contacts/{id}/favourite` (British spelling in the path; the JSON field is `favorite`), `PATCH /contacts/{id}/block`, `DELETE /contacts/{id}` — all with ownership verification.
-- **Messages (REST)**: `GET /messages/{peerPhoneNumber}` (full history with one peer, oldest first, scoped to the caller), `GET /conversations` (one entry per peer: `peerPhoneNumber`, `peerDisplayName`, `peerUsername`, `lastMessage {id, senderPhoneNumber, payload, sentAt, status}`, `unreadCount`; newest first). `unreadCount` = messages from the peer to the caller whose status is not `SEEN`. It's computed by a Mongo aggregation (`MessageRepository.findConversationSummaries`), and peer profiles come from one batched Postgres lookup.
-- **Presence (REST)**: `GET /presence/{phoneNumber}`, which reads Redis (`presence:online:*`, `presence:lastseen:*`).
-- **Calls (REST)**: `GET /calls/ice-servers`, with STUN from `application.properties`. TURN is unconfigured.
-- **Device token**: `PUT /users/me/device-token`. Push itself is a stub (`PushNotificationServiceImpl` logs `[PUSH-STUB]` and sends nothing).
-- **WebSocket `/ws/chat`** (JWT validated at handshake via `?token=`). Roadmap A1–A7 and B1–B4 are built:
-  - Session registry (`WebSocketSessionRegistry`, phone number → session) and targeted routing. One frame shape for everything: `SocketMessage {id, type, senderPhoneNumber, recipientPhoneNumber, payload, callId, timestamp}`, plus an optional `clientMessageId`, which is only serialized when it's set.
-  - `CHAT` is persisted to Mongo (`messages`, status `SENT`), then:
-    - the sender gets `SENT` (`id` = persisted id, `clientMessageId` echoed back);
-    - the recipient gets the `CHAT`, if online;
-    - the sender gets `DELIVERED` (same id) and the status becomes `DELIVERED`.
-  - If the recipient is offline, the sender still gets `SENT`, push is stubbed, and no DELIVERED is ever sent later.
-  - `SEEN` (client sends `id`): only the message's real recipient can mark it. The status becomes `SEEN` and the stored original sender gets `SEEN`.
-  - `TYPING` is relayed and not persisted. `SENT`/`DELIVERED` from a client are rejected (server-generated only).
-  - Presence: Redis online/last-seen is set on connect and disconnect.
-  - Calls: `CALL_REQUEST/ACCEPT/REJECT`, `OFFER/ANSWER/ICE_CANDIDATE`, `CALL_END`. Calls are tracked in `CallRegistry` (participant checks on every frame), and a disconnect mid-call sends `CALL_END` to the peer.
-- **Not built yet**: real FCM push (B5), redelivery of offline messages on reconnect, enforcement of blocking, and pagination. Known bugs are listed in `e2e/REPORT.md` (for example, a reconnect can orphan the live socket, and blocking has no effect).
+## What's implemented and tested
+Phases A (chat) and B (1:1 calling) of `Roadmap.md` are complete, including B5 (FCM push). `README.md` has the full REST and WebSocket contract. In short:
 
-## Tests
-- `src/test` (JUnit 5 + Mockito + Testcontainers) covers `GET /conversations` (controller with the real security chain, service, and the Mongo aggregation against a real `mongo:7` container) and the `SENT` ack. The Mongo test needs Docker and skips itself without it.
-- `e2e/` is a black-box suite against a running server (`e2e/run.sh`), with results in `e2e/REPORT.md`.
-- There's no Maven wrapper and no `mvn` on PATH. Use IntelliJ's bundled one: `"/Applications/IntelliJ IDEA.app/Contents/plugins/maven-plugin/lib/maven3/bin/mvn" clean verify`.
+- **Auth:** `POST /auth/register` (phone + username + password) and `POST /auth/login` (`identifier` = phone or username). Both return a JWT.
+- **Profile:** `GET/PUT /users/me` (email + displayName; username is immutable), `PUT/DELETE /users/me/device-token`. There is **no** `GET /users/{id}`; older docs claimed one.
+- **Contacts:** add (by username/phone/email), list, `PATCH /contacts/{id}/favourite` (British in the path, `favorite` in the JSON), `PATCH /contacts/{id}/block`, delete. All ownership-checked.
+- **Messages:** `GET /messages/{peer}` (newest first, `page`/`size`/`since`) and `GET /conversations` (one entry per peer, with last message and unread count).
+- **Presence:** `GET /presence/{phone}`, contacts only (403 otherwise). Hidden (offline, no last seen) if that user blocked you.
+- **Calls:** `GET /calls/ice-servers`. STUN always; TURN with time-limited HMAC credentials when `TURN_URLS` + `TURN_SECRET` are set.
+- **WebSocket `/ws/chat?token=`:** one envelope (`SocketMessage`) for everything.
+  - **Chat:** CHAT with a client-minted UUID `id`, SENT/DELIVERED/SEEN receipts, TYPING.
+  - **Offline catch-up:** pending messages are delivered on connect.
+  - **Idempotency:** a retry with the same `id` is re-acked, not re-delivered.
+  - **Calls:** CALL_REQUEST/ACCEPT/REJECT, OFFER/ANSWER/ICE_CANDIDATE, CALL_END. The server also generates `busy`, `missed` (45 s ring timeout) and `peer disconnected`.
+  - **Offline callees:** they keep ringing and get the CALL_REQUEST replayed on connect.
+  - **ERROR frames** with stable codes for every rejected frame.
+  - **Blocking** is silent everywhere.
+- **Push:** real FCM through firebase-admin when `FIREBASE_CREDENTIALS_PATH` is set, otherwise logged as `[PUSH-STUB]`. Dead tokens are cleared automatically.
+- **Code layout:** `ChatWebSocketHandler` is only lifecycle and dispatch. Chat logic is in `ChatMessageRouter`, calls in `CallSignalingRouter`, frame writing in `SocketMessenger`.
+
+## Not built (deliberately, or not yet)
+- Group chat, group calls, media messages and multi-device are out of v1 (`PRD.md`).
+- Single instance only: the session registry and call state are in memory. The scaling path is in the README.
+- No Mongo indexes and no Flyway migrations yet (schema is managed by `ddl-auto=update`).
+- Push isn't verified against a real Firebase project, and TURN isn't verified against a real coturn. Both are only unit-tested and checked by format.
+
+## Running and testing
+- `docker compose up --build` after `cp .env.example .env` and filling in `JWT_SECRET` (32+ chars) and `DB_PASSWORD`.
+- **Local:** `JWT_SECRET`, `DB_USERNAME` and `DB_PASSWORD` are required env vars; everything else defaults to localhost (README has the full table). **The app refuses to start without a 32+ character `JWT_SECRET`**; there is no fallback any more.
+- There's no Maven wrapper and no `mvn` on PATH on the dev machine. Use IntelliJ's bundled one: `"/Applications/IntelliJ IDEA.app/Contents/plugins/maven-plugin/lib/maven3/bin/mvn" clean verify`.
+- `mvn test`: unit tests plus Testcontainers integration tests (real Postgres/Mongo/Redis, real WS clients). **Needs Docker running**; without it they skip.
+- `e2e/run.sh`: a black-box suite against a running server. Exits non-zero unless everything passes. Start the server with `CALLS_RING_TIMEOUT_SECONDS=4` and run with `RING_TIMEOUT_SECONDS=4` to avoid 45 s waits.
+- The Postman collection was removed; `e2e/` replaced it.
+- Docker containers `vidchat-pg` (postgres:16, user `postgres`), `vidchat-mongo` and `vidchat-redis` exist on the dev machine on default ports: `docker start vidchat-pg vidchat-mongo vidchat-redis`.
+- `SPRING_PROFILES_ACTIVE=dev` turns on SQL logging and DEBUG logs. They're off by default.
 
 ## Read `Decisions.md` and `Rules.md` before changing anything
-Several things that might look like bugs or oversights on first read of the code are deliberate, already-discussed choices (e.g., `Contact`'s LAZY fetch types, the `/ws/**` permitAll rule, password auth instead of OTP). Check `Decisions.md` before "fixing" something that isn't broken.
+Several things that look like bugs are deliberate, for example:
+- blocked users get a SENT ack;
+- `CALL_NOT_FOUND` is also returned to non-participants;
+- presence returns 403 for non-contacts;
+- `/ws/**` and `/error` are `permitAll`;
+- LAZY fetch on `Contact`.
 
-## Recurring bug patterns from this project's real history — watch for these specifically
+## Recurring bug patterns from this project's real history (watch for these)
 
-**1. Stale incremental compilation.** By far the most common source of confusing bugs — source code looks correct, but the running behavior doesn't match, because IntelliJ's incremental compiler didn't actually pick up the change into `target/classes`. Fix: full `Build → Rebuild Project`, not just Run. This alone resolved probably a third of the real bugs hit while building this project.
+**1. Stale incremental compilation.** By far the most common cause of confusing bugs: the source looks right but the running code doesn't match, because the IDE's incremental compiler didn't update `target/classes`. Always do a full clean rebuild before concluding the logic is wrong.
 
-**2. Schema drift from `ddl-auto=update`.** This setting reliably adds new tables/columns, but does **not** reliably relax an existing `nullable=false`, widen a `varchar` length, or fix a mismatched unique constraint name. Symptom: an entity change compiles fine, but inserts/updates fail with a constraint violation that doesn't match what the (correct) entity code says should happen. Fix: drop and recreate the affected table(s) in dev.
+**2. Schema drift from `ddl-auto=update`.** It adds tables and columns, but does **not** widen a `varchar`, relax `nullable`, or fix a constraint. Example: `users.phone_number` went from 15 to 16 characters, so existing DBs need `ALTER TABLE users ALTER COLUMN phone_number TYPE varchar(16)`.
 
-**3. Kotlin/Java syntax mixing.** The developer has a Kotlin background. At least one real bug was caused by Kotlin array-literal syntax (`arrayOf(...)`, `[...]`) accidentally typed into a `.java` file. If something won't compile and the error is cryptic, check for Kotlin syntax leaking in.
+**3. Kotlin syntax in `.java` files.** `arrayOf(...)` and `[...]` literals have slipped in before. If compile errors are cryptic, look for these.
 
-**4. Spring Data JPA derived query method naming.** Method names must exactly match the property-path convention (`existsByOwnerIdAndContactUserId`, not `existsOwnerByContactUserId`) or Spring fails at **application startup** with a parameter-count mismatch error that can be non-obvious to trace back to the actual typo.
+**4. Spring Data derived query names.** They must match property paths exactly (`existsByOwner_PhoneNumberAndContactUser_PhoneNumberAndBlockedTrue`), or the app fails at **startup** with a confusing parameter error.
 
-**5. JWT secret length.** `jjwt` 0.12.x enforces HMAC-SHA key-length requirements — a secret under 256 bits (32+ characters) throws `WeakKeyException` the moment a token is generated. Any example/placeholder secret should be verified long enough before use, not assumed fine because it "looks like a secret."
+**5. JWT secret length.** jjwt needs 256-bit keys. This is now enforced at startup (`JwtUtil.validateSecret`).
 
-**6. Silent Spring Security 403s.** By default, Spring Security returns an empty-bodied 403 on auth failure, which makes debugging genuinely difficult. This project already has a fix in place: `JwtAuthenticationEntryPoint` returns a real JSON body with the actual reason. If you're extending security config, don't remove or bypass this — it's there because debugging blind cost real time before it existed.
+**6. Silent security failures.** `JwtAuthenticationEntryPoint` returns a JSON 401 body. Don't remove it. `/error` must stay permitted, or every server error shows up as 401.
 
-**7. The `User` import collision.** `org.springframework.security.core.userdetails.User` and this project's own `org.uj777.entity.User` share a class name. IDE autocomplete has picked the wrong one before. Always double check the import when `User.builder()...` doesn't resolve a field you expect it to have.
+**7. The `User` import collision.** `org.springframework.security.core.userdetails.User` vs `org.uj777.entity.User`. Check the import when `User.builder()` lacks a field.
 
-## Environment setup (for local dev)
-- `JWT_SECRET` is set as an IntelliJ run-configuration environment variable (not a `.env` file — deliberately decided to keep setup simple for a solo dev project). If running via a different mechanism (e.g., handed to an agent running headless), this needs to be set some other way — check `application.properties` for the exact property name (`jwt.secret`) and its fallback default.
-- PostgreSQL 18.4, local install, database name `vidchat_db`. MongoDB (`localhost:27017`, db `vidchat_messages`) and Redis (`localhost:6379`) are also required. There are also Docker containers `vidchat-pg` (postgres:16), `vidchat-mongo` and `vidchat-redis` on the default ports: `docker start vidchat-pg vidchat-mongo vidchat-redis`.
-- `spring.jpa.hibernate.ddl-auto=update`, `spring.jpa.show-sql=true` currently on.
-- A Postman collection (`VidChatBackend.postman_collection.json`) and environment (`VidChat_Local.postman_environment.json`) already exist covering Auth/User/Contact/Message (including `GET /conversations`, with assertions)/Call/Presence, with token auto-save scripts on Register/Login. Import both rather than rebuilding test coverage from scratch.
+**8. LAZY relations without a transaction.** Open-session-in-view is off. Touching `Contact.owner`/`contactUser` outside `@Transactional` throws `LazyInitializationException`, which surfaces as a 500. `ContactServiceImpl` is `@Transactional` for this reason.
 
-## What to do differently going forward, given the above
-Before declaring any new feature "done": (1) do a full rebuild, not incremental, (2) actually run a real request/connection against it from Postman or a test client, (3) test at least one negative case (unauthorized, not-found, invalid input), not just the happy path. This project's actual velocity problem so far hasn't been "writing the code" — it's been discovering, one slow round-trip at a time, that something silently didn't compile/apply the way it looked like it should. Front-loading the rebuild-and-real-test habit avoids repeating that.
+**9. Message ids are client-minted UUIDs.** Persist them with `insert()`, never `save()`: `save()` upserts, and would let a client overwrite someone else's message.
+
+## Definition of done
+1. Full clean rebuild.
+2. `mvn test` green (with Docker running).
+3. Start the server and run `e2e/run.sh`: green, including at least one negative case for the new behaviour.
+4. Update README's contract tables if the API or protocol changed.

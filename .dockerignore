@@ -1,0 +1,8 @@
+target/
+e2e/
+.git/
+.idea/
+*.iml
+.env
+.env.*
+secrets/

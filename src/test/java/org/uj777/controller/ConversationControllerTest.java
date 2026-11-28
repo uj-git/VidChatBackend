@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.uj777.dto.conversation.ConversationResponse;
@@ -29,6 +30,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 // Uses the real SecurityConfig + JwtAuthFilter, so these assert the actual auth wiring, not a mocked-out version of it
 @WebMvcTest(ConversationController.class)
 @Import({SecurityConfig.class, JwtAuthFilter.class, JwtAuthenticationEntryPoint.class, JwtUtil.class})
+@TestPropertySource(properties = "jwt.secret=test-only-secret-that-is-at-least-32-chars")
 class ConversationControllerTest {
 
     private static final String ME = "+910000000001";

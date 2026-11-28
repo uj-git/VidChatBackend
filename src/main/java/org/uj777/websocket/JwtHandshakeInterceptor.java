@@ -2,6 +2,7 @@ package org.uj777.websocket;
 
 import io.jsonwebtoken.Claims;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.server.ServerHttpRequest;
 import org.springframework.http.server.ServerHttpResponse;
@@ -13,6 +14,7 @@ import org.uj777.security.JwtUtil;
 
 import java.util.Map;
 
+@Slf4j
 @Component
 @RequiredArgsConstructor
 public class JwtHandshakeInterceptor implements HandshakeInterceptor {
@@ -30,13 +32,13 @@ public class JwtHandshakeInterceptor implements HandshakeInterceptor {
 
         if(token == null || !jwtUtil.isTokenValid(token)) {
             response.setStatusCode(HttpStatus.UNAUTHORIZED);
-            System.out.println("WebSocket handshake rejected — missing or invalid token");
+            log.info("WebSocket handshake rejected: missing or invalid token");
             return false;
         }
 
         Claims claims = jwtUtil.extractClaims(token);
         attributes.put("phoneNumber", claims.getSubject());
-        System.out.println("WebSocket handshake authenticated for: " + claims.getSubject());
+        log.debug("WebSocket handshake authenticated for {}", claims.getSubject());
         return true;
     }
 

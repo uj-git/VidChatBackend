@@ -1,6 +1,6 @@
 # VidChat — Architecture
 
-This documents the system as it actually exists after Phase A (real-time chat) and Phase B (1:1 calling), not the original plan. Written to be usable as interview prep: what was built, why it's shaped this way, and two real bugs caught during development that say more about engineering judgment than a feature list does.
+This documents the system as it actually exists after Phase A (real-time chat) and Phase B (1:1 calling), not the original plan. The wire contract (every REST endpoint, frame type and error code) lives in `README.md`. This file is about why it's shaped this way. Written to be usable as interview prep: what was built, why it's shaped this way, and two real bugs caught during development that say more about engineering judgment than a feature list does.
 
 ## What this is
 
@@ -14,7 +14,7 @@ Controller → Service (interface + impl) → Repository → Entity → DB
 
 Enforced consistently: controllers only ever speak DTOs (never entities), every service is split into an interface and an implementation even where there's only one implementation (a deliberate Dependency Inversion demonstration, not incidental), repositories only speak entities, constructor injection only via Lombok's `@RequiredArgsConstructor`. The one exception, done consistently: `@Value`-injected config fields (JWT secret, WebRTC STUN/TURN config) skip constructor injection, since that's property injection, not dependency injection.
 
-WebSocket message handling doesn't get its own service layer — routing logic lives directly in `ChatWebSocketHandler`. That's a conscious choice, not a layering violation: the strict Controller→Service split exists to keep REST handlers thin and testable, but the WebSocket handler's "requests" aren't REST calls, they're a continuous event stream. Introducing a service layer purely to satisfy the pattern would have added indirection without adding testability.
+WebSocket message handling doesn't get its own service layer. `ChatWebSocketHandler` handles the connection lifecycle and dispatch; chat routing lives in `ChatMessageRouter` and call signaling in `CallSignalingRouter` (both call into services); frame writing lives in `SocketMessenger`. That's a conscious choice, not a layering violation: the strict Controller→Service split exists to keep REST handlers thin and testable, but the WebSocket handler's "requests" aren't REST calls, they're a continuous event stream. Introducing a service layer purely to satisfy the pattern would have added indirection without adding testability.
 
 ## Identity and auth
 
@@ -34,9 +34,9 @@ The core architectural bet of this project: raw WebSocket over STOMP, because We
 
 ```java
 record SocketMessage(
-    String id,                    // persisted-message id (chat) or null (ephemeral/signaling)
-    MessageType type,              // CHAT, TYPING, DELIVERED, SEEN, CALL_REQUEST, CALL_ACCEPT,
-                                    // CALL_REJECT, OFFER, ANSWER, ICE_CANDIDATE, CALL_END
+    String id,                    // client-minted UUID of a chat message (also on its SENT/DELIVERED/SEEN), else null
+    MessageType type,              // CHAT, SENT, TYPING, DELIVERED, SEEN, CALL_REQUEST, CALL_ACCEPT,
+                                    // CALL_REJECT, OFFER, ANSWER, ICE_CANDIDATE, CALL_END, ERROR
     String senderPhoneNumber,       // always server-assigned, never trusted from the client
     String recipientPhoneNumber,
     String payload,                 // chat text, or an opaque SDP/ICE string the server never parses
@@ -47,7 +47,7 @@ record SocketMessage(
 
 `senderPhoneNumber` and `timestamp` are overwritten server-side on every inbound message before it's relayed — the same "never trust identity from the request" rule from REST, applied to the socket. `callId` is client-generated (a UUID minted by the caller) rather than server-generated, which avoids needing a separate acknowledgment round-trip just to tell the caller its own call's ID.
 
-**Routing** — when a message arrives, look up the recipient in the session registry and forward to *that session specifically*, never broadcast. Offline recipients get a clean no-op (logged, dropped) rather than an error, which is what makes the offline-message and offline-call-request paths gracefully degrade into persistence and push-notification hooks respectively.
+**Routing** — when a message arrives, look up the recipient in the session registry and forward to *that session specifically*, never broadcast. An offline recipient isn't an error: a chat message stays persisted as SENT and is delivered when they connect, and a call keeps ringing (via push) and is replayed when they connect. Both paths share the same "on connect, catch up" hook.
 
 ## Chat feature set
 
@@ -71,11 +71,22 @@ Both of these were only findable by exercising the system with real WebSocket co
 
 **2. Postman sandbox scope collision.** The Postman collection's test scripts (auto-saving the JWT after Register/Login, auto-saving the contact ID after Add Contact) all declared `const data = pm.response.json();` at the top level. Running the collection end-to-end with Newman — not just opening it in the Postman UI and clicking through — threw `SyntaxError: Identifier 'data' has already been declared` on the second and third scripts. Postman's script sandbox reuses one JS scope across all script executions within a single collection run, so three independent `const data` declarations collided. The failure was silent in a worse way than a crash: the token simply never got saved, so every subsequent request 401'd, and the actual root cause (a JS scoping bug three requests upstream) was easy to misdiagnose as "auth is broken." Fixed by wrapping each script body in an IIFE so each execution gets its own scope. Worth remembering as a general lesson: shared-interpreter test runners can have scope leakage between "independent" script blocks that a per-request mental model doesn't anticipate.
 
+## Hardening after the first live end-to-end run
+
+The `e2e/` suite found the bugs listed in `e2e/REPORT.md`. All of them are fixed, and the reasoning is in `Decisions.md`. The ones with an architectural lesson:
+
+- **The reconnect race:** removing the registry entry by phone number meant an old socket's late close unregistered the new one. Now removal is by `(phone, session)`, atomically.
+- **Presence that couldn't expire:** the online key now has a TTL, refreshed by a heartbeat.
+- **Errors masked as 401** by a secured `/error`.
+- **Blocking that nothing enforced.** It's now silent everywhere, including calls, which become "suppressed" calls that ring and end as missed.
+- **Calls:** no busy check, and only one of several calls ended on disconnect.
+- **An 8 KB default WebSocket buffer** that closed sockets on ordinary SDP offers.
+
 ## Known gaps — documented, not oversights
 
-- **TURN is unconfigured.** STUN-only works for same-network and many NAT types, which is what's actually testable in this environment. Real cross-NAT reliability needs a TURN relay, which requires either self-hosting `coturn` or a managed provider (Twilio, Xirsys) — a real account/cost decision, not something to default into silently. Config keys exist in `application.properties` (`webrtc.turn-servers`, `webrtc.turn-username`, `webrtc.turn-credential`), currently empty.
-- **FCM push is a stub, not a real integration.** `PushNotificationService` has a console-logging implementation instead of a `firebase-admin` one, deliberately mirroring the exact pattern `Decisions.md` already used for the reverted OTP/SMS design (mock the delivery mechanism, keep the interface boundary real). The trigger points are real and tested — an offline `CHAT` delivery and an offline `CALL_REQUEST` both correctly fire `notifyIncomingMessage`/`notifyIncomingCall` and correctly skip when no device token is registered. `PUT /users/me/device-token` exists and is tested. What's missing is purely the last mile: swapping the stub's `send()` body for a real Firebase Admin SDK call once a Firebase project and Android-side FCM registration exist. Callers don't change when that happens — that's the point of the interface boundary.
-- **Multi-device and group calls are explicit out-of-scope**, not gaps — see `PRD.md`. A single `deviceToken` column on `User` (not a per-device table) is a direct consequence of the single-active-session decision already made for v1.
+- **Single instance.** Session registry, call state and ring timers are in memory. The scaling path (Redis pub/sub for cross-instance routing, call state in Redis) is in the README.
+- **External infrastructure.** Push is real FCM (firebase-admin) when `FIREBASE_CREDENTIALS_PATH` is set, and TURN credentials are real coturn REST-API HMACs when `TURN_URLS`/`TURN_SECRET` are set. Neither has been exercised against a live Firebase project or coturn server; both are unit-tested and degrade cleanly (logged push, STUN only) when unconfigured.
+- **Multi-device and group calls are explicitly out of scope**, not gaps; see `PRD.md`. A single `deviceToken` column on `User` (not a per-device table) follows directly from the single-active-session decision.
 
 ## How the pieces fit together, in one sentence
 
