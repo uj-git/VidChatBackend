@@ -2,7 +2,7 @@
 // using real concurrent clients against /ws/chat?token=...
 import { randomUUID } from 'node:crypto';
 import {
-  http, registerAndLogin, connect, handshakeStatus, redisPresence, sleep,
+  http, registerAndLogin, connect, handshakeStatus, redis, redisPresence, sleep,
   createRecorder, pass, fail, partial, check,
 } from './lib.mjs';
 
@@ -192,6 +192,8 @@ await test('Presence online/offline in Redis', async () => {
   const a = await connect('A', A.token);
   await sleep(SETTLE);
   const during = await redisPresence(A.phoneNumber);
+  let ttl = null;
+  try { ttl = await redis('TTL', `presence:online:${A.phoneNumber}`); } catch { /* redis not reachable */ }
   const restDuring = await restPresence(B, A.phoneNumber);
   await a.close();
   await sleep(SETTLE);
@@ -201,9 +203,10 @@ await test('Presence online/offline in Redis', async () => {
     ? during.online === true && after.online === false && !!after.lastSeen
     : null;
   const restOk = restDuring?.online === true && restAfter?.online === false && !!restAfter?.lastSeenAt;
-  const evidence = `${during.source}: online during=${during.online}, after=${after.online}, lastseen=${after.lastSeen}; REST: during=${restDuring?.online}, after=${restAfter?.online}, lastSeenAt=${restAfter?.lastSeenAt}`;
+  const evidence = `${during.source}: online during=${during.online} (TTL ${ttl}s), after=${after.online}, lastseen=${after.lastSeen}; REST: during=${restDuring?.online}, after=${restAfter?.online}, lastSeenAt=${restAfter?.lastSeenAt}`;
   if (redisOk === null) return restOk ? partial(evidence, 'Redis not reachable directly; verified through GET /presence only') : fail(evidence);
-  return check(redisOk && restOk, evidence, 'Online key has no TTL: if the server crashes or is killed, users stay "online" forever');
+  // the online key must expire on its own (refreshed by the server heartbeat), so a crashed server can't leave users online forever
+  return check(redisOk && restOk && ttl > 0, evidence);
 });
 
 // ---------- Reconnect ----------

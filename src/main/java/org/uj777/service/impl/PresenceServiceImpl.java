@@ -1,12 +1,15 @@
 package org.uj777.service.impl;
 
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.uj777.dto.presence.PresenceResponse;
 import org.uj777.service.PresenceService;
 
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
 
 @Service
 @RequiredArgsConstructor
@@ -17,15 +20,25 @@ public class PresenceServiceImpl implements PresenceService {
 
     private final StringRedisTemplate redisTemplate;
 
+    // The online key expires on its own unless PresenceHeartbeat keeps refreshing it, so a crashed or killed
+    // server can't leave its users "online" forever. Must comfortably exceed presence.refresh-interval-ms.
+    @Value("${presence.online-ttl-seconds:90}")
+    private long onlineTtlSeconds;
+
     @Override
     public void markOnline(String phoneNumber) {
-        redisTemplate.opsForValue().set(ONLINE_KEY_PREFIX + phoneNumber, "1");
+        redisTemplate.opsForValue().set(ONLINE_KEY_PREFIX + phoneNumber, "1", Duration.ofSeconds(onlineTtlSeconds));
     }
 
     @Override
     public void markOffline(String phoneNumber) {
         redisTemplate.delete(ONLINE_KEY_PREFIX + phoneNumber);
         redisTemplate.opsForValue().set(LAST_SEEN_KEY_PREFIX + phoneNumber, Instant.now().toString());
+    }
+
+    @Override
+    public void refreshOnline(Collection<String> phoneNumbers) {
+        phoneNumbers.forEach(this::markOnline);
     }
 
     @Override

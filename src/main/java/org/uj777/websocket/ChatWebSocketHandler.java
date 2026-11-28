@@ -245,7 +245,12 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     @Override
     public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
         String phoneNumber = (String) session.getAttributes().get("phoneNumber");
-        sessionRegistry.remove(phoneNumber);
+        // false when this user already reconnected on a newer socket: that socket owns presence and calls now,
+        // so closing this stale one must not mark them offline or end their calls
+        if (!sessionRegistry.remove(phoneNumber, session)) {
+            print("Stale connection closed for: " + phoneNumber + " (a newer session is registered)");
+            return;
+        }
         presenceService.markOffline(phoneNumber);
 
         callRegistry.findActiveCallInvolving(phoneNumber).ifPresent(call -> {
