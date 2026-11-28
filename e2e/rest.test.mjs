@@ -197,6 +197,17 @@ await test('GET /messages/{peer} (empty conversation)', async () => {
   return check(r.status === 200 && Array.isArray(r.json), brief(r), 'Populated history is verified in the WS suite');
 });
 
+await test('GET /messages/{peer} pagination params are validated', async () => {
+  const peer = encodeURIComponent(B.phoneNumber);
+  const ok = await http('GET', `/messages/${peer}?page=0&size=10&since=2020-01-01T00:00:00Z`, { token: A.token });
+  const badSize = await http('GET', `/messages/${peer}?size=0`, { token: A.token });
+  const tooBig = await http('GET', `/messages/${peer}?size=5000`, { token: A.token });
+  const badSince = await http('GET', `/messages/${peer}?since=yesterday`, { token: A.token });
+  return check(ok.status === 200 && badSize.status === 400 && tooBig.status === 400 && badSince.status === 400,
+    `valid -> ${ok.status}; size=0 -> ${badSize.status}; size=5000 -> ${tooBig.status}; since=yesterday -> ${badSince.status}`,
+    'Paging over real data is covered in the WS suite');
+});
+
 await test('GET /messages/{peer} with no token (negative)', async () => {
   const r = await http('GET', `/messages/${encodeURIComponent(B.phoneNumber)}`);
   return check(r.status === 401, brief(r));

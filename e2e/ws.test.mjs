@@ -15,7 +15,7 @@ const C = await registerAndLogin('wsc');
 
 const is = (type, extra = {}) => (m) => m.type === type && Object.entries(extra).every(([k, v]) => m[k] === v);
 const history = async (self, peer) =>
-  (await http('GET', `/messages/${encodeURIComponent(peer.phoneNumber)}`, { token: self.token })).json ?? [];
+  (await http('GET', `/messages/${encodeURIComponent(peer.phoneNumber)}?size=200`, { token: self.token })).json ?? [];
 const restPresence = async (viewer, phone) =>
   (await http('GET', `/presence/${encodeURIComponent(phone)}`, { token: viewer.token })).json;
 const fmt = (m) => (m ? JSON.stringify({ type: m.type, from: m.senderPhoneNumber, to: m.recipientPhoneNumber, id: m.id, callId: m.callId, payload: m.payload }) : 'nothing');
@@ -41,16 +41,18 @@ await test('CHAT A->B live: B receives, A gets DELIVERED, persisted', async () =
   const a = await connect('A', A.token);
   const b = await connect('B', B.token);
   await sleep(SETTLE);
-  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'hello B (live)', senderPhoneNumber: '+910000000001' });
+  const clientId = randomUUID();
+  a.send({ type: 'CHAT', id: clientId, recipientPhoneNumber: B.phoneNumber, payload: 'hello B (live)', senderPhoneNumber: '+910000000001' });
+  const sent = await a.waitFor(is('SENT', { id: clientId }));
   const got = await b.waitFor(is('CHAT', { payload: 'hello B (live)' }));
   const ack = await a.waitFor(is('DELIVERED'));
   liveMsgId = got?.id;
   const hist = await history(A, B);
   const stored = hist.find((m) => m.id === got?.id);
   await a.close(); await b.close();
-  const ok = got && got.senderPhoneNumber === A.phoneNumber && ack?.id === got.id && stored?.status === 'DELIVERED';
+  const ok = !!sent && got?.id === clientId && got.senderPhoneNumber === A.phoneNumber && ack?.id === clientId && stored?.status === 'DELIVERED';
   return check(ok,
-    `B got ${fmt(got)}; A got ${fmt(ack)}; Mongo status=${stored?.status}`,
+    `A got SENT for its own id=${!!sent}; B got ${fmt(got)}; A got ${fmt(ack)}; Mongo status=${stored?.status}`,
     got?.senderPhoneNumber === A.phoneNumber ? 'Spoofed senderPhoneNumber in the payload was overwritten by the server (correct)' : 'SENDER SPOOFING POSSIBLE');
 });
 
@@ -65,7 +67,7 @@ await test('GET /messages/{peer} is symmetric and scoped to participants', async
 await test('CHAT to offline B: saved, then behaviour on B reconnect', async () => {
   const a = await connect('A', A.token);
   await sleep(SETTLE);
-  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'while you were away' });
+  a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: B.phoneNumber, payload: 'while you were away' });
   const noAck = await a.expectNone(is('DELIVERED'), 1200);
   const before = (await history(A, B)).find((m) => m.payload === 'while you were away');
   const b = await connect('B', B.token);
@@ -75,9 +77,86 @@ await test('CHAT to offline B: saved, then behaviour on B reconnect', async () =
   await a.close(); await b.close();
   if (!before) return fail('Message to offline user was not persisted');
   const evidence = `no DELIVERED to A while offline=${noAck}; stored status=${before.status}; on B reconnect: pushed=${!!pushed}, late DELIVERED to A=${!!lateAck}, status after=${after?.status}; B can fetch it via GET /messages=${!!after}`;
-  if (pushed && lateAck) return pass(evidence);
-  return partial(evidence,
-    'Persisted correctly, but nothing happens on reconnect: no replay of pending messages, no DELIVERED to the sender, status stays SENT forever. The client must poll GET /messages (which has no "since"/unread filter).');
+  return check(!!pushed && !!lateAck && lateAck.id === pushed.id && after?.status === 'DELIVERED', evidence);
+});
+
+await test('Several offline messages are replayed in send order on connect', async () => {
+  const a = await connect('A', A.token);
+  await sleep(SETTLE);
+  const ids = [randomUUID(), randomUUID(), randomUUID()];
+  for (const [i, id] of ids.entries()) {
+    a.send({ type: 'CHAT', id, recipientPhoneNumber: B.phoneNumber, payload: `queued ${i}` });
+    await a.waitFor(is('SENT', { id }));
+  }
+  const b = await connect('B', B.token);
+  const got = [];
+  for (let i = 0; i < ids.length; i++) got.push(await b.waitFor(is('CHAT'), 2000));
+  const acks = [];
+  for (let i = 0; i < ids.length; i++) acks.push(await a.waitFor(is('DELIVERED'), 2000));
+  await a.close(); await b.close();
+  return check(got.map((m) => m?.id).join() === ids.join() && acks.every(Boolean),
+    `replayed ids in order=${got.map((m) => m?.id).join() === ids.join()}; DELIVERED acks to A=${acks.filter(Boolean).length}/${ids.length}`);
+});
+
+await test('Idempotent retry: same id from same sender is re-acked, not re-delivered', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  const id = randomUUID();
+  a.send({ type: 'CHAT', id, recipientPhoneNumber: B.phoneNumber, payload: 'retry me' });
+  await a.waitFor(is('SENT', { id }));
+  const first = await b.waitFor(is('CHAT', { id }));
+  a.send({ type: 'CHAT', id, recipientPhoneNumber: B.phoneNumber, payload: 'retry me' });
+  const reAck = await a.waitFor(is('SENT', { id }));
+  const noDuplicate = await b.expectNone(is('CHAT', { id }), 800);
+  const stored = (await history(A, B)).filter((m) => m.id === id);
+  await a.close(); await b.close();
+  return check(!!first && !!reAck && noDuplicate && stored.length === 1,
+    `first delivered=${!!first}; retry re-acked SENT=${!!reAck}; B got it again=${!noDuplicate}; stored copies=${stored.length}`);
+});
+
+await test('Reusing another sender\'s message id is rejected (negative)', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  const c = await connect('C', C.token);
+  await sleep(SETTLE);
+  const id = randomUUID();
+  a.send({ type: 'CHAT', id, recipientPhoneNumber: B.phoneNumber, payload: 'original' });
+  await b.waitFor(is('CHAT', { id }));
+  c.send({ type: 'CHAT', id, recipientPhoneNumber: B.phoneNumber, payload: 'hijack' });
+  const hijacked = await b.waitFor(is('CHAT', { payload: 'hijack' }), 800);
+  const stored = (await history(A, B)).find((m) => m.id === id);
+  await a.close(); await b.close(); await c.close();
+  return check(!hijacked && stored?.payload === 'original' && stored?.senderPhoneNumber === A.phoneNumber,
+    `hijack delivered=${!!hijacked}; stored message still from A with payload "${stored?.payload}"`);
+});
+
+await test('CHAT without a UUID id is rejected (negative)', async () => {
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'no id' });
+  a.send({ type: 'CHAT', id: 'not-a-uuid', recipientPhoneNumber: B.phoneNumber, payload: 'bad id' });
+  const leaked = await b.waitFor((m) => m.type === 'CHAT' && /no id|bad id/.test(m.payload ?? ''), 800);
+  const persisted = (await history(A, B)).some((m) => /^(no id|bad id)$/.test(m.payload ?? ''));
+  await a.close(); await b.close();
+  return check(!leaked && !persisted, `delivered=${!!leaked}; persisted=${persisted}`);
+});
+
+await test('GET /messages pages newest first and honours since', async () => {
+  const peer = encodeURIComponent(B.phoneNumber);
+  const all = await history(A, B);
+  const page0 = (await http('GET', `/messages/${peer}?page=0&size=2`, { token: A.token })).json ?? [];
+  const page1 = (await http('GET', `/messages/${peer}?page=1&size=2`, { token: A.token })).json ?? [];
+  const since = all.length > 1
+    ? (await http('GET', `/messages/${peer}?since=${encodeURIComponent(all[1].sentAt)}`, { token: A.token })).json ?? []
+    : [];
+  const newestFirst = all.every((m, i) => i === 0 || Date.parse(all[i - 1].sentAt) >= Date.parse(m.sentAt));
+  return check(all.length >= 3 && newestFirst
+      && page0.map((m) => m.id).join() === all.slice(0, 2).map((m) => m.id).join()
+      && page1.map((m) => m.id).join() === all.slice(2, 4).map((m) => m.id).join()
+      && since.map((m) => m.id).join() === all[0].id,
+    `total=${all.length}, newest first=${newestFirst}; page0/page1 match the full list; since=<2nd newest> returned ${since.length}`);
 });
 
 await test('TYPING relay A->B (not persisted)', async () => {
@@ -98,7 +177,7 @@ await test('SEEN from B reaches A, status -> SEEN', async () => {
   const a = await connect('A', A.token);
   const b = await connect('B', B.token);
   await sleep(SETTLE);
-  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'please read' });
+  a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: B.phoneNumber, payload: 'please read' });
   const msg = await b.waitFor(is('CHAT', { payload: 'please read' }));
   // recipientPhoneNumber deliberately wrong (C): server should route to the stored sender, not trust this
   b.send({ type: 'SEEN', id: msg.id, recipientPhoneNumber: C.phoneNumber });
@@ -114,7 +193,7 @@ await test('SEEN by non-recipient is rejected (sender itself, and third party C)
   const b = await connect('B', B.token);
   const c = await connect('C', C.token);
   await sleep(SETTLE);
-  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'not for C' });
+  a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: B.phoneNumber, payload: 'not for C' });
   const msg = await b.waitFor(is('CHAT', { payload: 'not for C' }));
   await a.waitFor(is('DELIVERED'));
   c.send({ type: 'SEEN', id: msg.id, recipientPhoneNumber: A.phoneNumber });
@@ -147,8 +226,8 @@ await test('Malformed frames do not kill the socket', async () => {
   await sleep(SETTLE);
   a.ws.send('not json');
   a.send({ type: 'NOT_A_TYPE', recipientPhoneNumber: B.phoneNumber });
-  a.send({ type: 'CHAT' }); // missing recipient
-  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'still alive' });
+  a.send({ type: 'CHAT', id: randomUUID() }); // missing recipient
+  a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: B.phoneNumber, payload: 'still alive' });
   const got = await b.waitFor(is('CHAT', { payload: 'still alive' }));
   const aAlive = !a.closed;
   await a.close(); await b.close();
@@ -158,7 +237,7 @@ await test('Malformed frames do not kill the socket', async () => {
 await test('CHAT to a non-existent phone number', async () => {
   const a = await connect('A', A.token);
   await sleep(SETTLE);
-  a.send({ type: 'CHAT', recipientPhoneNumber: '+910000000999', payload: 'into the void' });
+  a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: '+910000000999', payload: 'into the void' });
   await sleep(600);
   const hist = (await http('GET', `/messages/${encodeURIComponent('+910000000999')}`, { token: A.token })).json ?? [];
   await a.close();
@@ -171,10 +250,10 @@ await test('CHAT with empty / huge payload', async () => {
   const a = await connect('A', A.token);
   const b = await connect('B', B.token);
   await sleep(SETTLE);
-  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber });
+  a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: B.phoneNumber });
   const empty = await b.waitFor(is('CHAT'), 1500);
   const big = 'x'.repeat(200_000);
-  a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: big });
+  a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: B.phoneNumber, payload: big });
   const gotBig = await b.waitFor((m) => m.type === 'CHAT' && m.payload?.length === big.length, 2000);
   await sleep(200);
   const aAlive = !a.closed;
@@ -218,7 +297,7 @@ await test('Reconnect: A connects twice, OLD socket closes -> A still reachable/
   const a2 = await connect('A2', A.token);
   await sleep(SETTLE);
 
-  b.send({ type: 'CHAT', recipientPhoneNumber: A.phoneNumber, payload: 'both open' });
+  b.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: A.phoneNumber, payload: 'both open' });
   const toNew = await a2.waitFor(is('CHAT', { payload: 'both open' }), 1500);
   const toOld = await a1.waitFor(is('CHAT', { payload: 'both open' }), 300);
   await b.waitFor(is('DELIVERED'), 800); // consume the ack for 'both open' so it can't be mistaken for the next one
@@ -227,7 +306,7 @@ await test('Reconnect: A connects twice, OLD socket closes -> A still reachable/
   await sleep(SETTLE);
   const presence = await redisPresence(A.phoneNumber);
   const rest = await restPresence(B, A.phoneNumber);
-  b.send({ type: 'CHAT', recipientPhoneNumber: A.phoneNumber, payload: 'after old closed' });
+  b.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: A.phoneNumber, payload: 'after old closed' });
   const afterClose = await a2.waitFor(is('CHAT', { payload: 'after old closed' }), 1500);
   const bAck = await b.waitFor(is('DELIVERED'), 800);
   const stored = (await history(B, A)).find((m) => m.payload === 'after old closed');
@@ -454,7 +533,7 @@ await test('Blocked user messaging / calling the blocker (negative)', async () =
   const a = await connect('A', A.token);
   const b = await connect('B', B.token);
   await sleep(SETTLE);
-  b.send({ type: 'CHAT', recipientPhoneNumber: A.phoneNumber, payload: 'you blocked me?' });
+  b.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: A.phoneNumber, payload: 'you blocked me?' });
   const looksSent = await b.waitFor(is('SENT'), 1200); // the blocked sender sees an ordinary SENT ack...
   const neverDelivered = await b.expectNone(is('DELIVERED'), 600); // ...that never becomes DELIVERED
   const chat = await a.waitFor(is('CHAT', { payload: 'you blocked me?' }), 600);
