@@ -270,6 +270,66 @@
                             "path": ["messages", "{{peerPhoneNumber}}"]
                         }
                     }
+                },
+                {
+                    "name": "List Conversations",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                                    "const list = pm.response.json();",
+                                    "pm.test('is an array, newest conversation first', () => {",
+                                    "    pm.expect(list).to.be.an('array');",
+                                    "    for (let i = 1; i < list.length; i++) {",
+                                    "        pm.expect(Date.parse(list[i - 1].lastMessage.sentAt)).to.be.at.least(Date.parse(list[i].lastMessage.sentAt));",
+                                    "    }",
+                                    "});",
+                                    "pm.test('entries have the documented shape', () => {",
+                                    "    list.forEach(c => pm.expect(c).to.have.all.keys('peerPhoneNumber', 'peerDisplayName', 'peerUsername', 'lastMessage', 'unreadCount'));",
+                                    "});"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "auth": {
+                            "type": "bearer",
+                            "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/conversations",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["conversations"]
+                        },
+                        "description": "The caller's conversation list (identity comes from the JWT). One entry per peer, newest lastMessage first. unreadCount = messages from the peer to the caller whose status is not SEEN."
+                    }
+                },
+                {
+                    "name": "List Conversations (no token)",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": ["pm.test('401 without a token', () => pm.response.to.have.status(401));"]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "auth": { "type": "noauth" },
+                        "url": {
+                            "raw": "{{baseUrl}}/conversations",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["conversations"]
+                        }
+                    }
                 }
             ]
         },
