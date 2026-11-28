@@ -238,9 +238,11 @@ await test('GET /calls/ice-servers', async () => {
   const r = await http('GET', '/calls/ice-servers', { token: A.token });
   const urls = (r.json?.iceServers ?? []).flatMap((s) => s.urls ?? []);
   const unauth = await http('GET', '/calls/ice-servers');
-  return check(r.status === 200 && urls.some((u) => u.startsWith('stun:')) && unauth.status === 401,
-    `${r.status} urls=${JSON.stringify(urls)}; no token -> ${unauth.status}`,
-    'STUN only; TURN unconfigured (documented gap)');
+  const turn = (r.json?.iceServers ?? []).find((s) => (s.urls ?? []).some((u) => /^turns?:/.test(u)));
+  // with TURN_URLS + TURN_SECRET set the TURN entry must carry "<expiry>:<phone>" credentials; without them, STUN only
+  const turnOk = turn ? turn.username?.endsWith(`:${A.phoneNumber}`) && !!turn.credential && r.json.ttlSeconds > 0 : r.json?.ttlSeconds === null;
+  return check(r.status === 200 && urls.some((u) => u.startsWith('stun:')) && turnOk && unauth.status === 401,
+    `${r.status} urls=${JSON.stringify(urls)}; TURN ${turn ? `username=${turn.username}` : 'not configured'}; no token -> ${unauth.status}`);
 });
 
 save();
