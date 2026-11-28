@@ -61,6 +61,7 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
             case SEEN -> handleSeen(senderPhoneNumber, incoming);
             // DELIVERED is server-generated only (it asserts the server actually routed the message live) — never accepted from a client
             case DELIVERED -> print("Rejected DELIVERED from " + senderPhoneNumber + " — server-generated only");
+            case SENT -> print("Rejected SENT from " + senderPhoneNumber + " — server-generated only");
             case CALL_REQUEST -> handleCallRequest(senderPhoneNumber, incoming);
             case CALL_ACCEPT -> handleCallAccept(senderPhoneNumber, incoming);
             case CALL_REJECT -> handleCallReject(senderPhoneNumber, incoming);
@@ -79,6 +80,14 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
                 saved.getId(), saved.getType(), saved.getSenderPhoneNumber(), saved.getRecipientPhoneNumber(),
                 saved.getPayload(), null, saved.getSentAt()
         );
+
+        // SENT goes back to the sender before anything is routed, so it learns the persisted id (keyed to its own
+        // clientMessageId) before any DELIVERED/SEEN for that id can arrive -- whether or not the recipient is online
+        SocketMessage sentAck = new SocketMessage(
+                saved.getId(), MessageType.SENT, senderPhoneNumber, outgoing.recipientPhoneNumber(),
+                null, null, saved.getSentAt(), incoming.clientMessageId()
+        );
+        sessionRegistry.sendTo(senderPhoneNumber, new TextMessage(objectMapper.writeValueAsString(sentAck)));
 
         boolean delivered = sessionRegistry.sendTo(
                 outgoing.recipientPhoneNumber(), new TextMessage(objectMapper.writeValueAsString(outgoing))
