@@ -75,6 +75,12 @@ public class ContactServiceImpl implements ContactService {
         return toResponse(contactRepository.save(contact));
     }
 
+    @Override
+    public boolean isBlockedBy(String blockerPhoneNumber, String otherPhoneNumber) {
+        return contactRepository.existsByOwner_PhoneNumberAndContactUser_PhoneNumberAndBlockedTrue(
+                blockerPhoneNumber, otherPhoneNumber);
+    }
+
     private Contact findOwnedContactOrThrow(String ownerPhoneNumber, Long contactId) {
         Contact contact = contactRepository.findById(contactId)
                 .orElseThrow(() -> new IllegalArgumentException("Contact not found"));

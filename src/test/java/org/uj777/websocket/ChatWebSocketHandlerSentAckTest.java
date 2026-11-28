@@ -12,6 +12,7 @@ import org.springframework.web.socket.WebSocketSession;
 import org.uj777.dto.message.MessageType;
 import org.uj777.dto.message.SocketMessage;
 import org.uj777.entity.Message;
+import org.uj777.service.ContactService;
 import org.uj777.service.MessageService;
 import org.uj777.service.PresenceService;
 import org.uj777.service.PushNotificationService;
@@ -40,6 +41,7 @@ class ChatWebSocketHandlerSentAckTest {
     private WebSocketSessionRegistry sessionRegistry;
     private MessageService messageService;
     private PushNotificationService pushNotificationService;
+    private ContactService contactService;
     private ChatWebSocketHandler handler;
     private WebSocketSession aliceSession;
 
@@ -48,8 +50,9 @@ class ChatWebSocketHandlerSentAckTest {
         sessionRegistry = mock(WebSocketSessionRegistry.class);
         messageService = mock(MessageService.class);
         pushNotificationService = mock(PushNotificationService.class);
+        contactService = mock(ContactService.class);
         handler = new ChatWebSocketHandler(sessionRegistry, messageService, mock(PresenceService.class),
-                new CallRegistry(), pushNotificationService, objectMapper);
+                new CallRegistry(), pushNotificationService, contactService, objectMapper);
 
         aliceSession = mock(WebSocketSession.class);
         Map<String, Object> attributes = new HashMap<>();
@@ -126,6 +129,32 @@ class ChatWebSocketHandlerSentAckTest {
         assertThat(sentAck.get("type").asText()).isEqualTo("SENT");
         assertThat(sentAck.get("id").asText()).isEqualTo("server-id-1");
         assertThat(sentAck.has("clientMessageId")).isFalse();
+    }
+
+    @Test
+    void chatToABlockerIsNotPersistedRoutedOrPushedButStillLooksSent() throws Exception {
+        when(contactService.isBlockedBy(BOB, ALICE)).thenReturn(true);
+        when(sessionRegistry.sendTo(any(), any())).thenReturn(true);
+
+        chat("{\"type\":\"CHAT\",\"recipientPhoneNumber\":\"" + BOB + "\",\"payload\":\"hi\",\"clientMessageId\":\"local-9\"}");
+
+        ArgumentCaptor<TextMessage> toAlice = ArgumentCaptor.forClass(TextMessage.class);
+        verify(sessionRegistry).sendTo(eq(ALICE), toAlice.capture());
+        JsonNode ack = parse(toAlice.getValue());
+        assertThat(ack.get("type").asText()).isEqualTo("SENT");
+        assertThat(ack.get("clientMessageId").asText()).isEqualTo("local-9");
+        verify(sessionRegistry, never()).sendTo(eq(BOB), any());
+        verify(messageService, never()).saveMessage(any());
+        verify(pushNotificationService, never()).notifyIncomingMessage(any(), any());
+    }
+
+    @Test
+    void typingToABlockerIsDropped() throws Exception {
+        when(contactService.isBlockedBy(BOB, ALICE)).thenReturn(true);
+
+        chat("{\"type\":\"TYPING\",\"recipientPhoneNumber\":\"" + BOB + "\"}");
+
+        verify(sessionRegistry, never()).sendTo(any(), any());
     }
 
     @Test

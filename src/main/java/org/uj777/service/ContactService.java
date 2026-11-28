@@ -11,4 +11,6 @@ public interface ContactService {
     void removeContact(String ownerPhoneNumber, Long contactId);
     ContactResponse toggleFavorite(String ownerPhoneNumber, Long contactId);
     ContactResponse toggleBlock(String ownerPhoneNumber, Long contactId);
+    // true when blockerPhoneNumber has otherPhoneNumber in their contacts with blocked=true
+    boolean isBlockedBy(String blockerPhoneNumber, String otherPhoneNumber);
 }

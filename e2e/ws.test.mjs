@@ -441,7 +441,9 @@ await test('Blocked user messaging / calling the blocker (negative)', async () =
   const b = await connect('B', B.token);
   await sleep(SETTLE);
   b.send({ type: 'CHAT', recipientPhoneNumber: A.phoneNumber, payload: 'you blocked me?' });
-  const chat = await a.waitFor(is('CHAT', { payload: 'you blocked me?' }), 1200);
+  const looksSent = await b.waitFor(is('SENT'), 1200); // the blocked sender sees an ordinary SENT ack...
+  const neverDelivered = await b.expectNone(is('DELIVERED'), 600); // ...that never becomes DELIVERED
+  const chat = await a.waitFor(is('CHAT', { payload: 'you blocked me?' }), 600);
   const persisted = (await history(A, B)).some((m) => m.payload === 'you blocked me?');
   b.send({ type: 'TYPING', recipientPhoneNumber: A.phoneNumber });
   const typing = await a.waitFor(is('TYPING', { senderPhoneNumber: B.phoneNumber }), 800);
@@ -449,11 +451,13 @@ await test('Blocked user messaging / calling the blocker (negative)', async () =
   b.send({ type: 'CALL_REQUEST', recipientPhoneNumber: A.phoneNumber, callId });
   const ring = await a.waitFor(is('CALL_REQUEST', { callId }), 1200);
   if (ring) b.send({ type: 'CALL_END', recipientPhoneNumber: A.phoneNumber, callId });
+  const callerView = await b.waitFor(is('CALL_END', { callId }), 1000);
   const pres = await restPresence(B, A.phoneNumber);
   await a.close(); await b.close();
-  const evidence = `blocked=${blk.json?.blocked}; B->A CHAT delivered=${!!chat}, persisted=${persisted}; TYPING delivered=${!!typing}; CALL_REQUEST rang A=${!!ring}; B can still see A's presence online=${pres?.online}`;
-  if (!chat && !ring && !typing) return pass(evidence);
-  return fail(evidence, 'The "blocked" flag is stored but never consulted by the WebSocket handler (or presence/history): blocking has no effect.');
+  const evidence = `blocked=${blk.json?.blocked}; B->A CHAT: B got SENT=${!!looksSent}, never DELIVERED=${neverDelivered}, A received=${!!chat}, persisted=${persisted}; TYPING delivered=${!!typing}; CALL_REQUEST rang A=${!!ring}, B saw CALL_END "${callerView?.payload}"; B sees A online=${pres?.online} lastSeenAt=${pres?.lastSeenAt}`;
+  const hidden = pres?.online === false && pres?.lastSeenAt == null;
+  return check(!!looksSent && neverDelivered && !chat && !persisted && !typing && !ring && callerView?.payload === 'callee offline' && hidden,
+    evidence, 'Blocking is silent: the blocked user sees exactly what an offline user would produce');
 });
 
 save();

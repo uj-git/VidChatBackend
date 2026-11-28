@@ -10,4 +10,5 @@ public interface ContactRepository extends JpaRepository<Contact, Long> {
     List<Contact> findByOwnerId(Long ownerId);
     Optional<Contact> findByOwnerIdAndContactUserId(Long ownerId, Long contactUserId);
     boolean existsByOwnerIdAndContactUserId(Long ownerId, Long contactUserId);
+    boolean existsByOwner_PhoneNumberAndContactUser_PhoneNumberAndBlockedTrue(String ownerPhoneNumber, String contactPhoneNumber);
 }

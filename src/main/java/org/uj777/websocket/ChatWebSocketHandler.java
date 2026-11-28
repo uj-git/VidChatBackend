@@ -10,7 +10,9 @@ import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 import org.uj777.dto.message.MessageType;
 import org.uj777.dto.message.SocketMessage;
+import org.bson.types.ObjectId;
 import org.uj777.entity.Message;
+import org.uj777.service.ContactService;
 import org.uj777.service.MessageService;
 import org.uj777.service.PresenceService;
 import org.uj777.service.PushNotificationService;
@@ -28,6 +30,7 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     private final PresenceService presenceService;
     private final CallRegistry callRegistry;
     private final PushNotificationService pushNotificationService;
+    private final ContactService contactService;
     private final ObjectMapper objectMapper;
 
     @Override
@@ -71,6 +74,18 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     }
 
     private void handleChat(String senderPhoneNumber, SocketMessage incoming) throws IOException {
+        if (contactService.isBlockedBy(incoming.recipientPhoneNumber(), senderPhoneNumber)) {
+            // Blocked: nothing persisted, routed or pushed. The sender still gets its SENT ack, exactly as for an
+            // offline recipient (one tick that never becomes two), so blocking is not observable from their side.
+            SocketMessage sentAck = new SocketMessage(
+                    new ObjectId().toHexString(), MessageType.SENT, senderPhoneNumber, incoming.recipientPhoneNumber(),
+                    null, null, Instant.now(), incoming.clientMessageId()
+            );
+            sessionRegistry.sendTo(senderPhoneNumber, new TextMessage(objectMapper.writeValueAsString(sentAck)));
+            print("Dropped CHAT from " + senderPhoneNumber + " — blocked by recipient");
+            return;
+        }
+
         Message saved = messageService.saveMessage(new SocketMessage(
                 null, incoming.type(), senderPhoneNumber, incoming.recipientPhoneNumber(),
                 incoming.payload(), null, Instant.now()
@@ -109,6 +124,11 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     }
 
     private void handleEphemeral(String senderPhoneNumber, SocketMessage incoming) throws IOException {
+        if (contactService.isBlockedBy(incoming.recipientPhoneNumber(), senderPhoneNumber)) {
+            print("Dropped " + incoming.type() + " from " + senderPhoneNumber + " — blocked by recipient");
+            return;
+        }
+
         SocketMessage outgoing = new SocketMessage(
                 null, incoming.type(), senderPhoneNumber, incoming.recipientPhoneNumber(),
                 incoming.payload(), null, Instant.now()
@@ -163,6 +183,12 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         }
 
         String calleePhoneNumber = incoming.recipientPhoneNumber();
+        if (contactService.isBlockedBy(calleePhoneNumber, callerPhoneNumber)) {
+            // indistinguishable from an offline callee for the caller; the callee is never rung or pushed
+            print("CALL_REQUEST from " + callerPhoneNumber + " to " + calleePhoneNumber + " — blocked by callee");
+            relay(MessageType.CALL_END, calleePhoneNumber, callerPhoneNumber, "callee offline", incoming.callId());
+            return;
+        }
         // registered before relaying, not after -- otherwise a callee fast enough to reply before this
         // method returns could have its CALL_ACCEPT rejected as "call not found" (a real race hit in testing)
         callRegistry.create(incoming.callId(), callerPhoneNumber, calleePhoneNumber);

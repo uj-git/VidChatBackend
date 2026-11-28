@@ -8,5 +8,5 @@ public interface PresenceService {
     void markOnline(String phoneNumber);
     void markOffline(String phoneNumber);
     void refreshOnline(Collection<String> phoneNumbers);
-    PresenceResponse getPresence(String phoneNumber);
+    PresenceResponse getPresence(String viewerPhoneNumber, String phoneNumber);
 }
