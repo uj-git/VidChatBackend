@@ -51,8 +51,9 @@ class ChatWebSocketHandlerSentAckTest {
         messageService = mock(MessageService.class);
         pushNotificationService = mock(PushNotificationService.class);
         contactService = mock(ContactService.class);
-        handler = new ChatWebSocketHandler(sessionRegistry, messageService, mock(PresenceService.class),
-                new CallRegistry(), pushNotificationService, contactService, objectMapper);
+        handler = new ChatWebSocketHandler(sessionRegistry, new SocketMessenger(sessionRegistry, objectMapper),
+                mock(CallSignalingRouter.class), messageService, mock(PresenceService.class),
+                pushNotificationService, contactService, objectMapper);
 
         aliceSession = mock(WebSocketSession.class);
         Map<String, Object> attributes = new HashMap<>();

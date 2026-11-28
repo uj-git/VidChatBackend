@@ -280,9 +280,7 @@ await test('Call signaling requires recipientPhoneNumber even when the server ig
   const acc = await a.waitFor(is('CALL_ACCEPT', { callId }), 1000);
   a.send({ type: 'CALL_END', recipientPhoneNumber: B.phoneNumber, callId });
   await a.close(); await b.close();
-  return acc ? pass('CALL_ACCEPT without recipient accepted')
-    : partial('CALL_ACCEPT without recipientPhoneNumber silently dropped',
-      'The generic "missing recipientPhoneNumber" guard runs before call handlers, so clients must send a field the server then ignores. Protocol quirk, not a security issue.');
+  return check(!!acc, `CALL_ACCEPT without recipientPhoneNumber relayed to the caller=${!!acc}`, 'The peer is derived from CallState');
 });
 
 await test('Call reject', async () => {
@@ -381,6 +379,24 @@ await test('Calling yourself (negative)', async () => {
     : pass('self call not rung');
 });
 
+await test('Unanswered call times out as "missed" for both sides', async () => {
+  const timeoutMs = Number(process.env.RING_TIMEOUT_SECONDS ?? 45) * 1000;
+  const a = await connect('A', A.token);
+  const b = await connect('B', B.token);
+  await sleep(SETTLE);
+  const callId = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: B.phoneNumber, callId });
+  const ring = await b.waitFor(is('CALL_REQUEST', { callId }));
+  const early = await a.expectNone(is('CALL_END', { callId }), Math.min(1000, timeoutMs / 2));
+  const missedA = await a.waitFor(is('CALL_END', { callId }), timeoutMs + 2000);
+  const missedB = await b.waitFor(is('CALL_END', { callId }), 1000);
+  b.send({ type: 'CALL_ACCEPT', callId }); // too late: the call is gone
+  const lateAccept = await a.expectNone(is('CALL_ACCEPT', { callId }), 600);
+  await a.close(); await b.close();
+  return check(!!ring && early && missedA?.payload === 'missed' && missedB?.payload === 'missed' && lateAccept,
+    `B rung=${!!ring}; no early end=${early}; after ~${timeoutMs / 1000}s A got ${fmt(missedA)}, B got ${fmt(missedB)}; late accept ignored=${lateAccept}`);
+});
+
 await test('Second call while callee is busy (negative)', async () => {
   const a = await connect('A', A.token);
   const b = await connect('B', B.token);
@@ -411,10 +427,8 @@ await test('Second call while callee is busy (negative)', async () => {
   }
   await a.close(); await b2.close(); await c.close();
 
-  const evidence = `second ring reached busy B=${!!secondRing}; C got busy/reject=${!!busySignal}; after B disconnect: A got CALL_END=${!!endA}, C got CALL_END=${!!endC}; orphaned call still relaying=${orphan}`;
-  if (!secondRing || busySignal) return pass(evidence);
-  return fail(evidence,
-    'No busy check: B can be rung (and accept) multiple calls at once. On disconnect, findActiveCallInvolving().findFirst() cleans only ONE call, leaving the other participant hanging and the call entry leaked in CallRegistry.');
+  const evidence = `second ring reached busy B=${!!secondRing}; C got ${fmt(busySignal)}; after B disconnect: A got CALL_END=${!!endA}; orphaned call still relaying=${orphan}`;
+  return check(!secondRing && busySignal?.type === 'CALL_REJECT' && busySignal?.payload === 'busy' && !!endA && orphan === 'none', evidence);
 });
 
 await test('Duplicate callId rejected', async () => {

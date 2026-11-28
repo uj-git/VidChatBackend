@@ -1,0 +1,157 @@
+package org.uj777.websocket;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.uj777.dto.message.MessageType;
+import org.uj777.dto.message.SocketMessage;
+import org.uj777.service.ContactService;
+import org.uj777.service.PushNotificationService;
+
+import java.time.Instant;
+import java.util.concurrent.ScheduledFuture;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class CallSignalingRouterTest {
+
+    private static final String A = "+910000000001";
+    private static final String B = "+910000000002";
+    private static final String C = "+910000000003";
+
+    private CallRegistry callRegistry;
+    private SocketMessenger messenger;
+    private ScheduledFuture<?> timer;
+    private CallSignalingRouter router;
+
+    @BeforeEach
+    void setUp() {
+        callRegistry = new CallRegistry();
+        messenger = mock(SocketMessenger.class);
+        when(messenger.relay(any(), any(), any(), any(), any())).thenReturn(true);
+        TaskScheduler scheduler = mock(TaskScheduler.class);
+        timer = mock(ScheduledFuture.class);
+        doReturn(timer).when(scheduler).schedule(any(Runnable.class), any(Instant.class));
+        router = new CallSignalingRouter(callRegistry, messenger, mock(ContactService.class),
+                mock(PushNotificationService.class), scheduler);
+        ReflectionTestUtils.setField(router, "ringTimeoutSeconds", 45L);
+    }
+
+    @Test
+    void callingYourselfIsRejectedAndNothingIsRegistered() {
+        router.handleCallRequest(A, request("c1", A));
+
+        assertThat(callRegistry.exists("c1")).isFalse();
+        verify(messenger, never()).relay(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void calleeInAnActiveCallGetsTheCallerABusyReject() {
+        startActiveCall("c1", A, B);
+
+        router.handleCallRequest(C, request("c2", B));
+
+        verify(messenger).relay(MessageType.CALL_REJECT, B, C, "busy", "c2");
+        verify(messenger, never()).relay(eq(MessageType.CALL_REQUEST), eq(C), eq(B), any(), eq("c2"));
+        assertThat(callRegistry.exists("c2")).isFalse();
+    }
+
+    @Test
+    void callerAlreadyInACallGetsBusy() {
+        startActiveCall("c1", A, B);
+
+        router.handleCallRequest(A, request("c2", C));
+
+        verify(messenger).relay(MessageType.CALL_REJECT, C, A, "busy", "c2");
+        assertThat(callRegistry.exists("c2")).isFalse();
+    }
+
+    @Test
+    void acceptingOneCallTurnsAwayOtherCallsStillRingingTheCallee() {
+        router.handleCallRequest(A, request("c1", B));
+        router.handleCallRequest(C, request("c2", B));
+
+        router.handleCallAccept(B, frame(MessageType.CALL_ACCEPT, "c1"));
+
+        verify(messenger).relay(MessageType.CALL_ACCEPT, B, A, null, "c1");
+        verify(messenger).relay(MessageType.CALL_REJECT, B, C, "busy", "c2");
+        assertThat(callRegistry.exists("c2")).isFalse();
+        assertThat(callRegistry.get("c1").orElseThrow().getStatus()).isEqualTo(CallStatus.ACTIVE);
+    }
+
+    @Test
+    void signalingFramesNeedNoRecipientAndGoToTheOtherParticipant() {
+        startActiveCall("c1", A, B);
+
+        router.handleSignalRelay(B, new SocketMessage(null, MessageType.ANSWER, null, null, "sdp", "c1", null));
+
+        verify(messenger).relay(MessageType.ANSWER, B, A, "sdp", "c1");
+    }
+
+    @Test
+    void unansweredCallTimesOutAsMissedForBothSides() {
+        router.handleCallRequest(A, request("c1", B));
+
+        router.onRingTimeout("c1");
+
+        verify(messenger).relay(MessageType.CALL_END, B, A, "missed", "c1");
+        verify(messenger).relay(MessageType.CALL_END, A, B, "missed", "c1");
+        assertThat(callRegistry.exists("c1")).isFalse();
+    }
+
+    @Test
+    void ringTimeoutIsANoOpOnceTheCallWasAccepted() {
+        startActiveCall("c1", A, B);
+
+        router.onRingTimeout("c1");
+
+        verify(messenger, never()).relay(eq(MessageType.CALL_END), anyString(), anyString(), anyString(), anyString());
+        assertThat(callRegistry.exists("c1")).isTrue();
+        verify(timer).cancel(false);
+    }
+
+    @Test
+    void disconnectEndsEveryCallTheUserIsPartOfAndNotifiesEachPeer() {
+        callRegistry.create("c1", A, B).setStatus(CallStatus.ACTIVE);
+        callRegistry.create("c2", C, B);
+
+        router.handleDisconnect(B);
+
+        verify(messenger).relay(MessageType.CALL_END, B, A, "peer disconnected", "c1");
+        verify(messenger).relay(MessageType.CALL_END, B, C, "peer disconnected", "c2");
+        assertThat(callRegistry.findAllInvolving(B)).isEmpty();
+    }
+
+    @Test
+    void nonParticipantCannotEndSomeoneElsesCall() {
+        startActiveCall("c1", A, B);
+
+        router.handleCallEnd(C, frame(MessageType.CALL_END, "c1"));
+
+        assertThat(callRegistry.exists("c1")).isTrue();
+        verify(messenger, never()).relay(eq(MessageType.CALL_END), any(), any(), isNull(), any());
+    }
+
+    private void startActiveCall(String callId, String caller, String callee) {
+        router.handleCallRequest(caller, request(callId, callee));
+        router.handleCallAccept(callee, frame(MessageType.CALL_ACCEPT, callId));
+    }
+
+    private SocketMessage request(String callId, String callee) {
+        return new SocketMessage(null, MessageType.CALL_REQUEST, null, callee, null, callId, null);
+    }
+
+    private SocketMessage frame(MessageType type, String callId) {
+        return new SocketMessage(null, type, null, null, null, callId, null);
+    }
+}
