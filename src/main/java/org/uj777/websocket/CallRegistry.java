@@ -19,10 +19,16 @@ public class CallRegistry {
     }
 
     public CallState create(String callId, String callerPhoneNumber, String calleePhoneNumber) {
+        return create(callId, callerPhoneNumber, calleePhoneNumber, null, false);
+    }
+
+    public CallState create(String callId, String callerPhoneNumber, String calleePhoneNumber, String requestPayload, boolean suppressed) {
         CallState call = CallState.builder()
                 .callId(callId)
                 .callerPhoneNumber(callerPhoneNumber)
                 .calleePhoneNumber(calleePhoneNumber)
+                .requestPayload(requestPayload)
+                .suppressed(suppressed)
                 .status(CallStatus.RINGING)
                 .createdAt(Instant.now())
                 .build();
@@ -52,7 +58,8 @@ public class CallRegistry {
 
     public List<CallState> findRingingFor(String calleePhoneNumber) {
         return calls.values().stream()
-                .filter(call -> call.getStatus() == CallStatus.RINGING && call.getCalleePhoneNumber().equals(calleePhoneNumber))
+                .filter(call -> call.getStatus() == CallStatus.RINGING && !call.isSuppressed()
+                        && call.getCalleePhoneNumber().equals(calleePhoneNumber))
                 .toList();
     }
 

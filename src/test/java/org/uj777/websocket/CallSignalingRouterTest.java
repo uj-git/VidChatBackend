@@ -22,6 +22,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -36,6 +37,8 @@ class CallSignalingRouterTest {
     private ScheduledFuture<?> timer;
     private CallSignalingRouter router;
     private UserService userService;
+    private ContactService contactService;
+    private PushNotificationService pushNotificationService;
 
     @BeforeEach
     void setUp() {
@@ -47,8 +50,10 @@ class CallSignalingRouterTest {
         doReturn(timer).when(scheduler).schedule(any(Runnable.class), any(Instant.class));
         userService = mock(UserService.class);
         when(userService.isRegistered(anyString())).thenReturn(true);
-        router = new CallSignalingRouter(callRegistry, messenger, mock(ContactService.class),
-                mock(PushNotificationService.class), userService, scheduler);
+        contactService = mock(ContactService.class);
+        pushNotificationService = mock(PushNotificationService.class);
+        router = new CallSignalingRouter(callRegistry, messenger, contactService,
+                pushNotificationService, userService, scheduler);
         ReflectionTestUtils.setField(router, "ringTimeoutSeconds", 45L);
     }
 
@@ -174,6 +179,52 @@ class CallSignalingRouterTest {
         router.handleSignalRelay(A, new SocketMessage(null, MessageType.OFFER, null, null, "sdp", "nope", null));
 
         verify(messenger).sendError(A, SocketErrorCode.CALL_NOT_FOUND, null, "nope");
+    }
+
+    @Test
+    void offlineCalleeKeepsRingingGetsAPushAndIsReplayedOnConnect() {
+        when(messenger.relay(eq(MessageType.CALL_REQUEST), any(), eq(B), any(), any())).thenReturn(false);
+
+        router.handleCallRequest(A, new SocketMessage(null, MessageType.CALL_REQUEST, null, B, "video", "c1", null));
+
+        assertThat(callRegistry.get("c1").orElseThrow().getStatus()).isEqualTo(CallStatus.RINGING);
+        verify(pushNotificationService).notifyIncomingCall(B, A, "c1");
+        verify(messenger, never()).relay(eq(MessageType.CALL_END), any(), any(), any(), any());
+
+        router.replayRinging(B);
+
+        verify(messenger, times(2)).relay(MessageType.CALL_REQUEST, A, B, "video", "c1");
+    }
+
+    @Test
+    void blockedCallerGetsASuppressedCallThatOnlyEverEndsAsMissed() {
+        when(contactService.isBlockedBy(B, A)).thenReturn(true);
+
+        router.handleCallRequest(A, request("c1", B));
+        router.replayRinging(B);
+        router.handleCallAccept(B, frame(MessageType.CALL_ACCEPT, "c1"));
+        router.handleDisconnect(B);
+
+        verify(messenger, never()).relay(eq(MessageType.CALL_REQUEST), any(), any(), any(), any());
+        verify(pushNotificationService, never()).notifyIncomingCall(any(), any(), any());
+        verify(messenger).sendError(B, SocketErrorCode.CALL_NOT_FOUND, null, "c1"); // callee can't see it
+        assertThat(callRegistry.exists("c1")).isTrue();                              // nor end it by disconnecting
+
+        router.onRingTimeout("c1");
+
+        verify(messenger).relay(MessageType.CALL_END, B, A, "missed", "c1");
+        verify(messenger, never()).relay(eq(MessageType.CALL_END), eq(A), eq(B), any(), any());
+    }
+
+    @Test
+    void blockedCallerIsNotToldTheCalleeIsBusy() {
+        startActiveCall("c1", C, B);
+        when(contactService.isBlockedBy(B, A)).thenReturn(true);
+
+        router.handleCallRequest(A, request("c2", B));
+
+        verify(messenger, never()).relay(eq(MessageType.CALL_REJECT), any(), eq(A), any(), any());
+        assertThat(callRegistry.exists("c2")).isTrue();
     }
 
     private void startActiveCall(String callId, String caller, String callee) {

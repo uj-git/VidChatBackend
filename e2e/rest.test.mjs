@@ -113,8 +113,11 @@ await test('PUT /users/me validation (negative)', async () => {
 await test('PUT /users/me/device-token', async () => {
   const ok = await http('PUT', '/users/me/device-token', { token: B.token, body: { deviceToken: 'e2e-fake-fcm-token' } });
   const blank = await http('PUT', '/users/me/device-token', { token: B.token, body: { deviceToken: '' } });
-  return check(ok.status === 204 && blank.status === 400, `valid -> ${ok.status}; blank -> ${blank.status}`,
-    'Token is write-only via API; push delivery itself is a console stub (see server log for [PUSH-STUB])');
+  const cleared = await http('DELETE', '/users/me/device-token', { token: B.token });
+  const unauth = await http('DELETE', '/users/me/device-token');
+  return check(ok.status === 204 && blank.status === 400 && cleared.status === 204 && unauth.status === 401,
+    `valid -> ${ok.status}; blank -> ${blank.status}; DELETE (logout) -> ${cleared.status}; DELETE without token -> ${unauth.status}`,
+    'Without FIREBASE_CREDENTIALS_PATH pushes are logged as [PUSH-STUB], not sent');
 });
 
 // ---------- Contacts ----------

@@ -14,6 +14,13 @@ public class CallState {
     private final String callerPhoneNumber;
     private final String calleePhoneNumber;
     private final Instant createdAt;
+    // the CALL_REQUEST payload (e.g. audio/video), kept so the ring can be replayed when an offline callee connects
+    private final String requestPayload;
+    // A call from someone the callee has blocked. It exists only on the caller's side: it rings until the timeout
+    // and ends as "missed", exactly like a call to an unavailable callee, but the callee is never rung, pushed or
+    // told anything, and is not treated as a participant (it can't be accepted, doesn't make them busy, and their
+    // disconnect doesn't end it).
+    private final boolean suppressed;
     @Setter
     private CallStatus status;
     // fires CALL_END "missed" if the call is still RINGING when it runs; cancelled on accept/reject/end
@@ -21,7 +28,7 @@ public class CallState {
     private ScheduledFuture<?> ringTimeout;
 
     public boolean hasParticipant(String phoneNumber) {
-        return callerPhoneNumber.equals(phoneNumber) || calleePhoneNumber.equals(phoneNumber);
+        return callerPhoneNumber.equals(phoneNumber) || (!suppressed && calleePhoneNumber.equals(phoneNumber));
     }
 
     public String otherParticipant(String phoneNumber) {

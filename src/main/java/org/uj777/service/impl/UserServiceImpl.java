@@ -40,6 +40,13 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
+    public void clearDeviceToken(String phoneNumber) {
+        User user = findUserOrThrow(phoneNumber);
+        user.setDeviceToken(null);
+        userRepository.save(user);
+    }
+
+    @Override
     public boolean isRegistered(String phoneNumber) {
         return userRepository.existsByPhoneNumber(phoneNumber);
     }

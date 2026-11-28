@@ -38,6 +38,7 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         sessionRegistry.register(phoneNumber, session);
         presenceService.markOnline(phoneNumber);
         log.info("Connection established: {} for {}", session.getId(), phoneNumber);
+        callRouter.replayRinging(phoneNumber);
         chatRouter.deliverPending(phoneNumber);
     }
 

@@ -26,7 +26,6 @@ public class CallSignalingRouter {
 
     static final String BUSY = "busy";
     static final String MISSED = "missed";
-    static final String CALLEE_OFFLINE = "callee offline";
     static final String PEER_DISCONNECTED = "peer disconnected";
 
     private final CallRegistry callRegistry;
@@ -59,12 +58,8 @@ public class CallSignalingRouter {
             reject(callerPhoneNumber, SocketErrorCode.UNKNOWN_RECIPIENT, callId, MessageType.CALL_REQUEST);
             return;
         }
-        if (contactService.isBlockedBy(calleePhoneNumber, callerPhoneNumber)) {
-            // indistinguishable from an offline callee for the caller; the callee is never rung or pushed
-            log.info("CALL_REQUEST {} from {} to {}: blocked by callee", callId, callerPhoneNumber, calleePhoneNumber);
-            messenger.relay(MessageType.CALL_END, calleePhoneNumber, callerPhoneNumber, CALLEE_OFFLINE, callId);
-            return;
-        }
+        // a blocked caller gets a suppressed call: from their side identical to ringing an unavailable callee
+        boolean blocked = contactService.isBlockedBy(calleePhoneNumber, callerPhoneNumber);
 
         CallState call;
         // the busy checks and the create must be one atomic step, or two simultaneous calls to the same idle
@@ -74,24 +69,40 @@ public class CallSignalingRouter {
                 reject(callerPhoneNumber, SocketErrorCode.CALL_ID_IN_USE, callId, MessageType.CALL_REQUEST);
                 return;
             }
-            if (callRegistry.isInAnyCall(callerPhoneNumber) || callRegistry.isInActiveCall(calleePhoneNumber)) {
+            // a blocked caller never learns the callee is busy -- that would reveal they're online and in a call
+            if (callRegistry.isInAnyCall(callerPhoneNumber) || (!blocked && callRegistry.isInActiveCall(calleePhoneNumber))) {
                 log.info("CALL_REQUEST {} from {} to {}: busy", callId, callerPhoneNumber, calleePhoneNumber);
                 messenger.relay(MessageType.CALL_REJECT, calleePhoneNumber, callerPhoneNumber, BUSY, callId);
                 return;
             }
             // registered before relaying, not after -- otherwise a callee fast enough to reply before this
             // method returns could have its CALL_ACCEPT rejected as "call not found" (a real race hit in testing)
-            call = callRegistry.create(callId, callerPhoneNumber, calleePhoneNumber);
+            call = callRegistry.create(callId, callerPhoneNumber, calleePhoneNumber, incoming.payload(), blocked);
             call.setRingTimeout(taskScheduler.schedule(() -> onRingTimeout(callId),
                     Instant.now().plus(Duration.ofSeconds(ringTimeoutSeconds))));
         }
 
+        if (blocked) {
+            log.info("CALL_REQUEST {} from {} to {}: blocked by callee, suppressed", callId, callerPhoneNumber, calleePhoneNumber);
+            return;
+        }
+
         boolean rung = messenger.relay(MessageType.CALL_REQUEST, callerPhoneNumber, calleePhoneNumber, incoming.payload(), callId);
         if (!rung) {
-            callRegistry.remove(callId);
-            log.info("CALL_REQUEST {} from {} to {}: callee offline, call not started", callId, callerPhoneNumber, calleePhoneNumber);
+            // No live socket: the call keeps RINGING. The push wakes the app, whose new socket gets the CALL_REQUEST
+            // replayed by replayRinging(); if nobody connects before the timeout the caller gets CALL_END "missed".
+            log.info("CALL_REQUEST {} from {} to {}: callee offline, ringing via push", callId, callerPhoneNumber, calleePhoneNumber);
             pushNotificationService.notifyIncomingCall(calleePhoneNumber, callerPhoneNumber, callId);
-            messenger.relay(MessageType.CALL_END, calleePhoneNumber, callerPhoneNumber, CALLEE_OFFLINE, callId);
+        }
+    }
+
+    // Called once a user's socket is registered: re-sends every call still ringing them, so a callee woken by the
+    // call push sees the ring. Suppressed (blocked) calls are excluded by findRingingFor.
+    public void replayRinging(String calleePhoneNumber) {
+        for (CallState call : callRegistry.findRingingFor(calleePhoneNumber)) {
+            log.info("Replaying CALL_REQUEST {} from {} to {}", call.getCallId(), call.getCallerPhoneNumber(), calleePhoneNumber);
+            messenger.relay(MessageType.CALL_REQUEST, call.getCallerPhoneNumber(), calleePhoneNumber,
+                    call.getRequestPayload(), call.getCallId());
         }
     }
 
@@ -129,14 +140,14 @@ public class CallSignalingRouter {
     // offer/answer/ice-candidate: the server never inspects the payload, it's an opaque relay between the two participants
     public void handleSignalRelay(String senderPhoneNumber, SocketMessage incoming) {
         CallState call = requireParticipant(incoming.callId(), senderPhoneNumber, incoming.type());
-        if (call == null) return;
+        if (call == null || call.isSuppressed()) return;
         messenger.relay(incoming.type(), senderPhoneNumber, call.otherParticipant(senderPhoneNumber), incoming.payload(), call.getCallId());
     }
 
     public void handleCallEnd(String senderPhoneNumber, SocketMessage incoming) {
         CallState call = requireParticipant(incoming.callId(), senderPhoneNumber, MessageType.CALL_END);
         if (call == null) return;
-        if (callRegistry.remove(call.getCallId()).isPresent()) {
+        if (callRegistry.remove(call.getCallId()).isPresent() && !call.isSuppressed()) {
             messenger.relay(MessageType.CALL_END, senderPhoneNumber, call.otherParticipant(senderPhoneNumber), incoming.payload(), call.getCallId());
         }
     }
@@ -145,7 +156,7 @@ public class CallSignalingRouter {
     // (e.g. one active call plus a ring that hasn't been displaced yet); ending only one would leak the rest.
     public void handleDisconnect(String phoneNumber) {
         for (CallState call : callRegistry.findAllInvolving(phoneNumber)) {
-            if (callRegistry.remove(call.getCallId()).isPresent()) {
+            if (callRegistry.remove(call.getCallId()).isPresent() && !call.isSuppressed()) {
                 messenger.relay(MessageType.CALL_END, phoneNumber, call.otherParticipant(phoneNumber), PEER_DISCONNECTED, call.getCallId());
             }
         }
@@ -163,7 +174,9 @@ public class CallSignalingRouter {
                     call.getCalleePhoneNumber(), ringTimeoutSeconds);
             messenger.relay(MessageType.CALL_END, call.getCalleePhoneNumber(), call.getCallerPhoneNumber(), MISSED, callId);
             // stops the ringing UI on the callee's side too, if they're connected
-            messenger.relay(MessageType.CALL_END, call.getCallerPhoneNumber(), call.getCalleePhoneNumber(), MISSED, callId);
+            if (!call.isSuppressed()) {
+                messenger.relay(MessageType.CALL_END, call.getCallerPhoneNumber(), call.getCalleePhoneNumber(), MISSED, callId);
+            }
         });
     }
 

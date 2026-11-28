@@ -400,19 +400,37 @@ await test('Call reject', async () => {
     `caller self-accept blocked=${selfAccept}; A got CALL_REJECT=${!!rej}; OFFER after reject dropped=${offerDropped}`);
 });
 
-await test('Call to offline callee', async () => {
+await test('Call to offline callee keeps ringing and is replayed when the callee connects', async () => {
+  const a = await connect('A', A.token);
+  await sleep(SETTLE);
+  const callId = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: C.phoneNumber, callId, payload: 'audio' });
+  const noEarlyEnd = await a.expectNone(is('CALL_END', { callId }), 800);
+  const c = await connect('C', C.token); // e.g. woken by the call push
+  const replayed = await c.waitFor(is('CALL_REQUEST', { callId }), 1500);
+  c.send({ type: 'CALL_ACCEPT', callId });
+  const accepted = await a.waitFor(is('CALL_ACCEPT', { callId }), 1500);
+  a.send({ type: 'CALL_END', callId });
+  await c.waitFor(is('CALL_END', { callId }), 1000);
+  await a.close(); await c.close();
+  return check(noEarlyEnd && replayed?.senderPhoneNumber === A.phoneNumber && replayed?.payload === 'audio' && !!accepted,
+    `no immediate CALL_END=${noEarlyEnd}; replay on connect=${fmt(replayed)}; accept reached A=${!!accepted}`,
+    'Push stub logs [PUSH-STUB] for the offline callee (real FCM needs FIREBASE_CREDENTIALS_PATH)');
+});
+
+await test('Call to offline callee that never connects ends as "missed"', async () => {
+  const timeoutMs = Number(process.env.RING_TIMEOUT_SECONDS ?? 45) * 1000;
   const a = await connect('A', A.token);
   await sleep(SETTLE);
   const callId = randomUUID();
   a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: C.phoneNumber, callId });
-  const end = await a.waitFor(is('CALL_END', { callId }));
-  // registry entry must be gone: re-using the callId should be allowed now
-  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: C.phoneNumber, callId });
-  const end2 = await a.waitFor(is('CALL_END', { callId }));
+  const missed = await a.waitFor(is('CALL_END', { callId }), timeoutMs + 2000);
   await a.close();
-  return check(end?.payload === 'callee offline' && end?.senderPhoneNumber === C.phoneNumber && !!end2,
-    `A got ${fmt(end)}; call state cleaned (callId reusable)=${!!end2}`,
-    'Push stub fires notifyIncomingCall (check server log). No missed-call record is stored anywhere.');
+  // C connecting afterwards must not be rung for the dead call
+  const c = await connect('C', C.token);
+  const staleRing = await c.waitFor(is('CALL_REQUEST', { callId }), 600);
+  await c.close();
+  return check(missed?.payload === 'missed' && !staleRing, `A got ${fmt(missed)}; stale ring after timeout=${!!staleRing}`);
 });
 
 await test('Mid-call disconnect: other side gets CALL_END, state cleaned', async () => {
@@ -578,13 +596,13 @@ await test('Blocked user messaging / calling the blocker (negative)', async () =
   const callId = randomUUID();
   b.send({ type: 'CALL_REQUEST', recipientPhoneNumber: A.phoneNumber, callId });
   const ring = await a.waitFor(is('CALL_REQUEST', { callId }), 1200);
-  if (ring) b.send({ type: 'CALL_END', recipientPhoneNumber: A.phoneNumber, callId });
-  const callerView = await b.waitFor(is('CALL_END', { callId }), 1000);
+  // what an unavailable callee produces: no answer, then CALL_END "missed" at the ring timeout
+  const callerView = await b.waitFor(is('CALL_END', { callId }), Number(process.env.RING_TIMEOUT_SECONDS ?? 45) * 1000 + 2000);
   const pres = await restPresence(B, A.phoneNumber);
   await a.close(); await b.close();
   const evidence = `blocked=${blk.json?.blocked}; B->A CHAT: B got SENT=${!!looksSent}, never DELIVERED=${neverDelivered}, A received=${!!chat}, persisted=${persisted}; TYPING delivered=${!!typing}; CALL_REQUEST rang A=${!!ring}, B saw CALL_END "${callerView?.payload}"; B sees A online=${pres?.online} lastSeenAt=${pres?.lastSeenAt}`;
   const hidden = pres?.online === false && pres?.lastSeenAt == null;
-  return check(!!looksSent && neverDelivered && !chat && !persisted && !typing && !ring && callerView?.payload === 'callee offline' && hidden,
+  return check(!!looksSent && neverDelivered && !chat && !persisted && !typing && !ring && callerView?.payload === 'missed' && hidden,
     evidence, 'Blocking is silent: the blocked user sees exactly what an offline user would produce');
 });
 
