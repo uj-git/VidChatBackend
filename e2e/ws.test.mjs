@@ -12,6 +12,8 @@ const SETTLE = 400; // let afterConnectionEstablished/Closed finish server-side
 const A = await registerAndLogin('wsa');
 const B = await registerAndLogin('wsb');
 const C = await registerAndLogin('wsc');
+// presence is contacts-only: B watches A in the presence/reconnect/block tests
+await http('POST', '/contacts', { token: B.token, body: { identifier: A.phoneNumber } });
 
 const is = (type, extra = {}) => (m) => m.type === type && Object.entries(extra).every(([k, v]) => m[k] === v);
 const history = async (self, peer) =>
@@ -200,14 +202,15 @@ await test('SEEN by non-recipient is rejected (sender itself, and third party C)
   a.send({ type: 'SEEN', id: msg.id, recipientPhoneNumber: B.phoneNumber });
   c.send({ type: 'SEEN', id: 'does-not-exist', recipientPhoneNumber: A.phoneNumber });
   const noAckToA = await a.expectNone(is('SEEN'), 1200);
+  const errC = [await c.waitFor(is('ERROR', { payload: 'SEEN_REJECTED' }), 800), await c.waitFor(is('ERROR', { payload: 'SEEN_REJECTED' }), 800)];
+  const errA = await a.waitFor(is('ERROR', { payload: 'SEEN_REJECTED', id: msg.id }), 800);
   const stored = (await history(A, B)).find((m) => m.id === msg.id);
   // the sessions must survive the rejected frames
   c.send({ type: 'TYPING', recipientPhoneNumber: A.phoneNumber });
   const cStillAlive = !!(await a.waitFor(is('TYPING', { senderPhoneNumber: C.phoneNumber })));
   await a.close(); await b.close(); await c.close();
-  return check(noAckToA && stored?.status === 'DELIVERED' && cStillAlive,
-    `no SEEN reached A=${noAckToA}; status stayed ${stored?.status}; sockets alive after rejection=${cStillAlive}`,
-    'Rejection is silent: the client gets no error frame back');
+  return check(noAckToA && stored?.status === 'DELIVERED' && cStillAlive && errC.every(Boolean) && !!errA,
+    `no SEEN reached A=${noAckToA}; status stayed ${stored?.status}; ERROR SEEN_REJECTED to C=${errC.filter(Boolean).length}/2, to A=${!!errA}; sockets alive=${cStillAlive}`);
 });
 
 await test('DELIVERED sent by a client is ignored (negative)', async () => {
@@ -216,52 +219,69 @@ await test('DELIVERED sent by a client is ignored (negative)', async () => {
   await sleep(SETTLE);
   b.send({ type: 'DELIVERED', id: liveMsgId, recipientPhoneNumber: A.phoneNumber });
   const none = await a.expectNone(is('DELIVERED'), 1000);
+  const err = await b.waitFor(is('ERROR', { payload: 'SERVER_GENERATED_ONLY', id: liveMsgId }), 500);
   await a.close(); await b.close();
-  return check(none, `forged DELIVERED reached A=${!none}`);
+  return check(none && !!err, `forged DELIVERED reached A=${!none}; B got ERROR SERVER_GENERATED_ONLY=${!!err}`);
 });
 
 await test('Malformed frames do not kill the socket', async () => {
   const a = await connect('A', A.token);
   const b = await connect('B', B.token);
   await sleep(SETTLE);
+  const noRecipientId = randomUUID();
   a.ws.send('not json');
-  a.send({ type: 'NOT_A_TYPE', recipientPhoneNumber: B.phoneNumber });
-  a.send({ type: 'CHAT', id: randomUUID() }); // missing recipient
+  a.send({ type: 'NOT_A_TYPE', recipientPhoneNumber: B.phoneNumber, callId: 'x1' });
+  a.send({ type: 'CHAT', id: noRecipientId, payload: 'no recipient' });
   a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: B.phoneNumber, payload: 'still alive' });
   const got = await b.waitFor(is('CHAT', { payload: 'still alive' }));
+  const errs = [
+    await a.waitFor(is('ERROR', { payload: 'MALFORMED_FRAME' }), 500),
+    await a.waitFor(is('ERROR', { payload: 'UNKNOWN_TYPE', callId: 'x1' }), 500),
+    await a.waitFor(is('ERROR', { payload: 'MISSING_RECIPIENT', id: noRecipientId }), 500),
+  ];
   const aAlive = !a.closed;
   await a.close(); await b.close();
-  return check(!!got && aAlive, `follow-up CHAT delivered=${!!got}; sender socket still open=${aAlive}`);
+  return check(!!got && aAlive && errs.every(Boolean),
+    `follow-up CHAT delivered=${!!got}; sender socket still open=${aAlive}; ERROR frames (malformed, unknown type, missing recipient)=${errs.map((e) => !!e).join(',')}`);
 });
 
 await test('CHAT to a non-existent phone number', async () => {
   const a = await connect('A', A.token);
   await sleep(SETTLE);
-  a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: '+910000000999', payload: 'into the void' });
-  await sleep(600);
+  const id = randomUUID();
+  a.send({ type: 'CHAT', id, recipientPhoneNumber: '+910000000999', payload: 'into the void' });
+  const err = await a.waitFor(is('ERROR', { id }), 1000);
+  const self = randomUUID();
+  a.send({ type: 'CHAT', id: self, recipientPhoneNumber: A.phoneNumber, payload: 'note to self' });
+  const selfErr = await a.waitFor(is('ERROR', { id: self }), 1000);
   const hist = (await http('GET', `/messages/${encodeURIComponent('+910000000999')}`, { token: A.token })).json ?? [];
+  const noSent = await a.expectNone(is('SENT', { id }), 300);
   await a.close();
-  return hist.length > 0
-    ? partial(`message persisted to unregistered recipient (${hist.length} stored)`, 'No recipient validation: arbitrary numbers accumulate documents in Mongo and trigger push lookups')
-    : pass('not persisted');
+  return check(err?.payload === 'UNKNOWN_RECIPIENT' && selfErr?.payload === 'SELF_RECIPIENT' && hist.length === 0 && noSent,
+    `unregistered -> ${fmt(err)}; to self -> ${selfErr?.payload}; persisted=${hist.length}; SENT=${!noSent}`);
 });
 
 await test('CHAT with empty / huge payload', async () => {
   const a = await connect('A', A.token);
   const b = await connect('B', B.token);
   await sleep(SETTLE);
-  a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: B.phoneNumber });
-  const empty = await b.waitFor(is('CHAT'), 1500);
-  const big = 'x'.repeat(200_000);
-  a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: B.phoneNumber, payload: big });
-  const gotBig = await b.waitFor((m) => m.type === 'CHAT' && m.payload?.length === big.length, 2000);
-  await sleep(200);
-  const aAlive = !a.closed;
+  const emptyId = randomUUID();
+  a.send({ type: 'CHAT', id: emptyId, recipientPhoneNumber: B.phoneNumber });
+  const emptyErr = await a.waitFor(is('ERROR', { id: emptyId }), 1000);
+  const bigId = randomUUID();
+  a.send({ type: 'CHAT', id: bigId, recipientPhoneNumber: B.phoneNumber, payload: 'x'.repeat(200_000) });
+  const bigErr = await a.waitFor(is('ERROR', { id: bigId }), 2000);
+  const delivered = await b.waitFor(is('CHAT'), 300);
+  // the oversized frame must not have killed the connection
+  a.send({ type: 'CHAT', id: randomUUID(), recipientPhoneNumber: B.phoneNumber, payload: 'after big' });
+  const after = await b.waitFor(is('CHAT', { payload: 'after big' }), 1500);
+  // SDP offers are often > 8 KB (Tomcat's default buffer): a 20 KB payload must get through
+  const sdpId = randomUUID();
+  a.send({ type: 'CHAT', id: sdpId, recipientPhoneNumber: B.phoneNumber, payload: 'y'.repeat(20_000) });
+  const mid = await b.waitFor(is('CHAT', { id: sdpId }), 1500);
   await a.close(); await b.close();
-  const notes = [];
-  if (empty) notes.push('a CHAT with null payload is accepted, persisted and delivered (no content validation)');
-  if (!gotBig) notes.push(`200 KB payload not delivered; A socket ${aAlive ? 'open' : 'closed by server'} (default text buffer limit, no client-visible error)`);
-  return notes.length ? partial(`null payload delivered=${!!empty}; 200KB delivered=${!!gotBig}`, notes.join('; ')) : pass('validated');
+  return check(emptyErr?.payload === 'MISSING_PAYLOAD' && bigErr?.payload === 'PAYLOAD_TOO_LARGE' && !delivered && !!after && !!mid,
+    `null payload -> ${emptyErr?.payload}; 200 KB -> ${bigErr?.payload}; socket alive after=${!!after}; 20 KB delivered=${!!mid}`);
 });
 
 // ---------- Presence ----------
@@ -431,13 +451,17 @@ await test('Non-participant cannot inject into a call (negative)', async () => {
   c.send({ type: 'OFFER', recipientPhoneNumber: B.phoneNumber, callId, payload: 'evil sdp' });
   c.send({ type: 'CALL_END', recipientPhoneNumber: B.phoneNumber, callId });
   c.send({ type: 'CALL_REQUEST', recipientPhoneNumber: A.phoneNumber, callId }); // hijack existing callId
+  const cErrors = [];
+  for (let i = 0; i < 4; i++) cErrors.push((await c.waitFor(is('ERROR', { callId }), 800))?.payload);
   const aClean = await a.expectNone((m) => m.callId === callId, 900);
   const bClean = await b.expectNone((m) => m.callId === callId, 300);
   b.send({ type: 'CALL_ACCEPT', recipientPhoneNumber: A.phoneNumber, callId });
   const stillWorks = await a.waitFor(is('CALL_ACCEPT', { callId }));
   a.send({ type: 'CALL_END', recipientPhoneNumber: B.phoneNumber, callId });
   await a.close(); await b.close(); await c.close();
-  return check(aClean && bClean && !!stillWorks, `nothing from C reached A=${aClean} or B=${bClean}; real call unaffected=${!!stillWorks}`);
+  const expected = ['CALL_NOT_FOUND', 'CALL_NOT_FOUND', 'CALL_NOT_FOUND', 'CALL_ID_IN_USE'];
+  return check(aClean && bClean && !!stillWorks && cErrors.join() === expected.join(),
+    `nothing from C reached A=${aClean} or B=${bClean}; real call unaffected=${!!stillWorks}; C got ERRORs ${cErrors.join(',')}`);
 });
 
 await test('Calling yourself (negative)', async () => {
@@ -446,6 +470,7 @@ await test('Calling yourself (negative)', async () => {
   const callId = randomUUID();
   a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: A.phoneNumber, callId });
   const selfRing = await a.waitFor(is('CALL_REQUEST', { callId }), 1000);
+  const selfErr = await a.waitFor(is('ERROR', { callId }), 500);
   let selfAccepted = null;
   if (selfRing) {
     a.send({ type: 'CALL_ACCEPT', recipientPhoneNumber: A.phoneNumber, callId });
@@ -455,7 +480,17 @@ await test('Calling yourself (negative)', async () => {
   await a.close();
   return selfRing
     ? fail(`A received its own CALL_REQUEST; self CALL_ACCEPT relayed=${!!selfAccepted}`, 'No caller != callee check: a self-call is registered, rings yourself, and can be accepted')
-    : pass('self call not rung');
+    : check(selfErr?.payload === 'SELF_RECIPIENT', `self call not rung; A got ${fmt(selfErr)}`);
+});
+
+await test('Call to an unregistered number is an ERROR', async () => {
+  const a = await connect('A', A.token);
+  await sleep(SETTLE);
+  const callId = randomUUID();
+  a.send({ type: 'CALL_REQUEST', recipientPhoneNumber: '+910000000999', callId });
+  const err = await a.waitFor(is('ERROR', { callId }), 1000);
+  await a.close();
+  return check(err?.payload === 'UNKNOWN_RECIPIENT', `A got ${fmt(err)}`);
 });
 
 await test('Unanswered call times out as "missed" for both sides', async () => {

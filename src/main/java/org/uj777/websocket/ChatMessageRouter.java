@@ -5,11 +5,13 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import org.uj777.dto.message.ChatSaveResult;
 import org.uj777.dto.message.MessageType;
+import org.uj777.dto.message.SocketErrorCode;
 import org.uj777.dto.message.SocketMessage;
 import org.uj777.entity.Message;
 import org.uj777.service.ContactService;
 import org.uj777.service.MessageService;
 import org.uj777.service.PushNotificationService;
+import org.uj777.service.UserService;
 
 import java.time.Instant;
 import java.util.List;
@@ -29,21 +31,25 @@ public class ChatMessageRouter {
     private final MessageService messageService;
     private final ContactService contactService;
     private final PushNotificationService pushNotificationService;
+    private final UserService userService;
 
     // The client mints the message id (a UUID) so it knows it before the server answers: the optimistic bubble,
     // the SENT/DELIVERED/SEEN acks and any retry after a dropped connection all refer to the same id.
     public void handleChat(String senderPhoneNumber, SocketMessage incoming) {
         String recipientPhoneNumber = incoming.recipientPhoneNumber();
-        if (recipientPhoneNumber == null) {
-            log.info("Rejected CHAT from {}: missing recipientPhoneNumber", senderPhoneNumber);
-            return;
-        }
         if (incoming.id() == null || !UUID_FORMAT.matcher(incoming.id()).matches()) {
-            log.info("Rejected CHAT from {}: id must be a client-generated UUID, got {}", senderPhoneNumber, incoming.id());
+            reject(senderPhoneNumber, SocketErrorCode.INVALID_ID, incoming.id(), "CHAT id must be a client-generated UUID");
             return;
         }
         // canonical lowercase so a retry differing only in case is still recognised as the same message
         String id = incoming.id().toLowerCase(Locale.ROOT);
+        if (!validRecipient(senderPhoneNumber, recipientPhoneNumber, id)) {
+            return;
+        }
+        if (incoming.payload() == null || incoming.payload().isBlank()) {
+            reject(senderPhoneNumber, SocketErrorCode.MISSING_PAYLOAD, id, "empty CHAT");
+            return;
+        }
 
         if (contactService.isBlockedBy(recipientPhoneNumber, senderPhoneNumber)) {
             // Blocked: nothing persisted, routed or pushed. The sender still gets its SENT ack, exactly as for an
@@ -57,7 +63,7 @@ public class ChatMessageRouter {
         Message saved = result.message();
         switch (result.outcome()) {
             case CONFLICT -> {
-                log.warn("Rejected CHAT from {}: id {} belongs to another sender's message", senderPhoneNumber, id);
+                reject(senderPhoneNumber, SocketErrorCode.ID_CONFLICT, id, "id belongs to another sender's message");
                 return;
             }
             case DUPLICATE -> {
@@ -85,8 +91,7 @@ public class ChatMessageRouter {
 
     public void handleTyping(String senderPhoneNumber, SocketMessage incoming) {
         String recipientPhoneNumber = incoming.recipientPhoneNumber();
-        if (recipientPhoneNumber == null) {
-            log.info("Rejected TYPING from {}: missing recipientPhoneNumber", senderPhoneNumber);
+        if (!validRecipient(senderPhoneNumber, recipientPhoneNumber, null)) {
             return;
         }
         if (contactService.isBlockedBy(recipientPhoneNumber, senderPhoneNumber)) {
@@ -98,7 +103,7 @@ public class ChatMessageRouter {
 
     public void handleSeen(String viewerPhoneNumber, SocketMessage incoming) {
         if (incoming.id() == null) {
-            log.info("Rejected SEEN from {}: missing message id", viewerPhoneNumber);
+            reject(viewerPhoneNumber, SocketErrorCode.INVALID_ID, null, "SEEN without a message id");
             return;
         }
 
@@ -107,7 +112,8 @@ public class ChatMessageRouter {
             // markSeen verifies viewerPhoneNumber is the message's actual recipient before mutating it
             updated = messageService.markSeen(incoming.id().toLowerCase(Locale.ROOT), viewerPhoneNumber);
         } catch (IllegalArgumentException e) {
-            log.info("Rejected SEEN from {} for message {}: {}", viewerPhoneNumber, incoming.id(), e.getMessage());
+            // "not found" and "not yours" share one code so the error can't be used to probe other users' ids
+            reject(viewerPhoneNumber, SocketErrorCode.SEEN_REJECTED, incoming.id(), e.getMessage());
             return;
         }
 
@@ -143,6 +149,27 @@ public class ChatMessageRouter {
                     null, null, Instant.now()));
         }
         return delivered;
+    }
+
+    private boolean validRecipient(String senderPhoneNumber, String recipientPhoneNumber, String id) {
+        if (recipientPhoneNumber == null) {
+            reject(senderPhoneNumber, SocketErrorCode.MISSING_RECIPIENT, id, "missing recipientPhoneNumber");
+            return false;
+        }
+        if (recipientPhoneNumber.equals(senderPhoneNumber)) {
+            reject(senderPhoneNumber, SocketErrorCode.SELF_RECIPIENT, id, "recipient is the sender");
+            return false;
+        }
+        if (!userService.isRegistered(recipientPhoneNumber)) {
+            reject(senderPhoneNumber, SocketErrorCode.UNKNOWN_RECIPIENT, id, recipientPhoneNumber + " is not registered");
+            return false;
+        }
+        return true;
+    }
+
+    private void reject(String phoneNumber, SocketErrorCode code, String id, String detail) {
+        log.info("Rejected frame from {}: {} ({})", phoneNumber, code, detail);
+        messenger.sendError(phoneNumber, code, id, null);
     }
 
     private void sendSentAck(String senderPhoneNumber, String recipientPhoneNumber, String id, Instant sentAt) {

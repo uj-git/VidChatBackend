@@ -3,6 +3,7 @@ package org.uj777.service.impl;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.uj777.dto.presence.PresenceResponse;
 import org.uj777.service.ContactService;
@@ -45,6 +46,10 @@ public class PresenceServiceImpl implements PresenceService {
 
     @Override
     public PresenceResponse getPresence(String viewerPhoneNumber, String phoneNumber) {
+        // presence is only for people you've added; otherwise any account could poll any number's online status
+        if (!viewerPhoneNumber.equals(phoneNumber) && !contactService.isContact(viewerPhoneNumber, phoneNumber)) {
+            throw new AccessDeniedException("Presence is only available for your contacts");
+        }
         // someone who blocked the viewer looks like a user who has never been online: no online flag, no last seen
         if (contactService.isBlockedBy(phoneNumber, viewerPhoneNumber)) {
             return new PresenceResponse(phoneNumber, false, null);

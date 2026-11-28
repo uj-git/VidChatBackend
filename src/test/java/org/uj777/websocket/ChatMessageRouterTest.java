@@ -11,6 +11,8 @@ import org.uj777.entity.Message;
 import org.uj777.service.ContactService;
 import org.uj777.service.MessageService;
 import org.uj777.service.PushNotificationService;
+import org.uj777.service.UserService;
+import org.uj777.dto.message.SocketErrorCode;
 
 import java.time.Instant;
 import java.util.List;
@@ -38,6 +40,7 @@ class ChatMessageRouterTest {
     private ContactService contactService;
     private PushNotificationService pushNotificationService;
     private ChatMessageRouter router;
+    private UserService userService;
 
     @BeforeEach
     void setUp() {
@@ -45,7 +48,9 @@ class ChatMessageRouterTest {
         messageService = mock(MessageService.class);
         contactService = mock(ContactService.class);
         pushNotificationService = mock(PushNotificationService.class);
-        router = new ChatMessageRouter(messenger, messageService, contactService, pushNotificationService);
+        userService = mock(UserService.class);
+        when(userService.isRegistered(anyString())).thenReturn(true);
+        router = new ChatMessageRouter(messenger, messageService, contactService, pushNotificationService, userService);
     }
 
     @Test
@@ -101,6 +106,39 @@ class ChatMessageRouterTest {
 
         verify(messenger, never()).send(eq(BOB), any());
         verify(messenger, never()).send(eq(MALLORY), any());
+        verify(messenger).sendError(MALLORY, SocketErrorCode.ID_CONFLICT, ID, null);
+    }
+
+    @Test
+    void chatToAnUnregisteredNumberIsAnErrorAndNotStored() {
+        when(userService.isRegistered(BOB)).thenReturn(false);
+
+        router.handleChat(ALICE, chat(ID));
+
+        verify(messenger).sendError(ALICE, SocketErrorCode.UNKNOWN_RECIPIENT, ID, null);
+        verify(messageService, never()).saveChat(any(), any(), any(), any());
+    }
+
+    @Test
+    void chatToYourselfOrWithoutTextOrRecipientIsAnError() {
+        router.handleChat(BOB, chat(ID));
+        router.handleChat(ALICE, new SocketMessage(ID, MessageType.CHAT, null, BOB, "  ", null, null));
+        router.handleChat(ALICE, new SocketMessage(ID, MessageType.CHAT, null, null, "hi", null, null));
+
+        verify(messenger).sendError(BOB, SocketErrorCode.SELF_RECIPIENT, ID, null);
+        verify(messenger).sendError(ALICE, SocketErrorCode.MISSING_PAYLOAD, ID, null);
+        verify(messenger).sendError(ALICE, SocketErrorCode.MISSING_RECIPIENT, ID, null);
+        verify(messageService, never()).saveChat(any(), any(), any(), any());
+    }
+
+    @Test
+    void rejectedSeenIsAnError() {
+        when(messageService.markSeen(ID, ALICE)).thenThrow(new IllegalArgumentException("This message was not sent to you"));
+
+        router.handleSeen(ALICE, new SocketMessage(ID, MessageType.SEEN, null, null, null, null, null));
+
+        verify(messenger).sendError(ALICE, SocketErrorCode.SEEN_REJECTED, ID, null);
+        verify(messenger, never()).send(any(), any());
     }
 
     @Test
@@ -110,6 +148,8 @@ class ChatMessageRouterTest {
 
         verify(messageService, never()).saveChat(any(), any(), any(), any());
         verify(messenger, never()).send(any(), any());
+        verify(messenger).sendError(ALICE, SocketErrorCode.INVALID_ID, null, null);
+        verify(messenger).sendError(ALICE, SocketErrorCode.INVALID_ID, "not-a-uuid", null);
     }
 
     @Test

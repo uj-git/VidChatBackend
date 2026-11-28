@@ -8,6 +8,8 @@ import org.uj777.dto.message.MessageType;
 import org.uj777.dto.message.SocketMessage;
 import org.uj777.service.ContactService;
 import org.uj777.service.PushNotificationService;
+import org.uj777.service.UserService;
+import org.uj777.dto.message.SocketErrorCode;
 
 import java.time.Instant;
 import java.util.concurrent.ScheduledFuture;
@@ -33,6 +35,7 @@ class CallSignalingRouterTest {
     private SocketMessenger messenger;
     private ScheduledFuture<?> timer;
     private CallSignalingRouter router;
+    private UserService userService;
 
     @BeforeEach
     void setUp() {
@@ -42,8 +45,10 @@ class CallSignalingRouterTest {
         TaskScheduler scheduler = mock(TaskScheduler.class);
         timer = mock(ScheduledFuture.class);
         doReturn(timer).when(scheduler).schedule(any(Runnable.class), any(Instant.class));
+        userService = mock(UserService.class);
+        when(userService.isRegistered(anyString())).thenReturn(true);
         router = new CallSignalingRouter(callRegistry, messenger, mock(ContactService.class),
-                mock(PushNotificationService.class), scheduler);
+                mock(PushNotificationService.class), userService, scheduler);
         ReflectionTestUtils.setField(router, "ringTimeoutSeconds", 45L);
     }
 
@@ -53,6 +58,27 @@ class CallSignalingRouterTest {
 
         assertThat(callRegistry.exists("c1")).isFalse();
         verify(messenger, never()).relay(any(), any(), any(), any(), any());
+        verify(messenger).sendError(A, SocketErrorCode.SELF_RECIPIENT, null, "c1");
+    }
+
+    @Test
+    void callingAnUnregisteredNumberIsAnError() {
+        when(userService.isRegistered(C)).thenReturn(false);
+
+        router.handleCallRequest(A, request("c1", C));
+
+        verify(messenger).sendError(A, SocketErrorCode.UNKNOWN_RECIPIENT, null, "c1");
+        assertThat(callRegistry.exists("c1")).isFalse();
+    }
+
+    @Test
+    void callerAcceptingTheirOwnCallIsAnInvalidState() {
+        router.handleCallRequest(A, request("c1", B));
+
+        router.handleCallAccept(A, frame(MessageType.CALL_ACCEPT, "c1"));
+
+        verify(messenger).sendError(A, SocketErrorCode.INVALID_CALL_STATE, null, "c1");
+        assertThat(callRegistry.get("c1").orElseThrow().getStatus()).isEqualTo(CallStatus.RINGING);
     }
 
     @Test
@@ -140,6 +166,14 @@ class CallSignalingRouterTest {
 
         assertThat(callRegistry.exists("c1")).isTrue();
         verify(messenger, never()).relay(eq(MessageType.CALL_END), any(), any(), isNull(), any());
+        verify(messenger).sendError(C, SocketErrorCode.CALL_NOT_FOUND, null, "c1");
+    }
+
+    @Test
+    void signalingOnAnUnknownCallIsAnError() {
+        router.handleSignalRelay(A, new SocketMessage(null, MessageType.OFFER, null, null, "sdp", "nope", null));
+
+        verify(messenger).sendError(A, SocketErrorCode.CALL_NOT_FOUND, null, "nope");
     }
 
     private void startActiveCall(String callId, String caller, String callee) {

@@ -76,6 +76,11 @@ public class ContactServiceImpl implements ContactService {
     }
 
     @Override
+    public boolean isContact(String ownerPhoneNumber, String otherPhoneNumber) {
+        return contactRepository.existsByOwner_PhoneNumberAndContactUser_PhoneNumber(ownerPhoneNumber, otherPhoneNumber);
+    }
+
+    @Override
     public boolean isBlockedBy(String blockerPhoneNumber, String otherPhoneNumber) {
         return contactRepository.existsByOwner_PhoneNumberAndContactUser_PhoneNumberAndBlockedTrue(
                 blockerPhoneNumber, otherPhoneNumber);

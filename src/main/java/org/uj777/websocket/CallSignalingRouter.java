@@ -6,9 +6,11 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
 import org.uj777.dto.message.MessageType;
+import org.uj777.dto.message.SocketErrorCode;
 import org.uj777.dto.message.SocketMessage;
 import org.uj777.service.ContactService;
 import org.uj777.service.PushNotificationService;
+import org.uj777.service.UserService;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -31,6 +33,7 @@ public class CallSignalingRouter {
     private final SocketMessenger messenger;
     private final ContactService contactService;
     private final PushNotificationService pushNotificationService;
+    private final UserService userService;
     private final TaskScheduler taskScheduler;
 
     @Value("${calls.ring-timeout-seconds:45}")
@@ -40,12 +43,20 @@ public class CallSignalingRouter {
     public void handleCallRequest(String callerPhoneNumber, SocketMessage incoming) {
         String callId = incoming.callId();
         String calleePhoneNumber = incoming.recipientPhoneNumber();
-        if (callId == null || calleePhoneNumber == null) {
-            log.info("Rejected CALL_REQUEST from {}: missing callId or recipientPhoneNumber", callerPhoneNumber);
+        if (callId == null) {
+            reject(callerPhoneNumber, SocketErrorCode.MISSING_CALL_ID, null, MessageType.CALL_REQUEST);
+            return;
+        }
+        if (calleePhoneNumber == null) {
+            reject(callerPhoneNumber, SocketErrorCode.MISSING_RECIPIENT, callId, MessageType.CALL_REQUEST);
             return;
         }
         if (calleePhoneNumber.equals(callerPhoneNumber)) {
-            log.info("Rejected CALL_REQUEST from {}: cannot call yourself", callerPhoneNumber);
+            reject(callerPhoneNumber, SocketErrorCode.SELF_RECIPIENT, callId, MessageType.CALL_REQUEST);
+            return;
+        }
+        if (!userService.isRegistered(calleePhoneNumber)) {
+            reject(callerPhoneNumber, SocketErrorCode.UNKNOWN_RECIPIENT, callId, MessageType.CALL_REQUEST);
             return;
         }
         if (contactService.isBlockedBy(calleePhoneNumber, callerPhoneNumber)) {
@@ -60,7 +71,7 @@ public class CallSignalingRouter {
         // callee could both pass the check
         synchronized (callRegistry) {
             if (callRegistry.exists(callId)) {
-                log.info("Rejected CALL_REQUEST from {}: callId already in use: {}", callerPhoneNumber, callId);
+                reject(callerPhoneNumber, SocketErrorCode.CALL_ID_IN_USE, callId, MessageType.CALL_REQUEST);
                 return;
             }
             if (callRegistry.isInAnyCall(callerPhoneNumber) || callRegistry.isInActiveCall(calleePhoneNumber)) {
@@ -160,7 +171,7 @@ public class CallSignalingRouter {
         CallState call = requireParticipant(callId, phoneNumber, type);
         if (call == null) return null;
         if (!call.getCalleePhoneNumber().equals(phoneNumber) || call.getStatus() != CallStatus.RINGING) {
-            log.info("Rejected {} from {} for call {}: not the callee or call not ringing", type, phoneNumber, callId);
+            reject(phoneNumber, SocketErrorCode.INVALID_CALL_STATE, callId, type);
             return null;
         }
         return call;
@@ -168,14 +179,20 @@ public class CallSignalingRouter {
 
     private CallState requireParticipant(String callId, String phoneNumber, MessageType type) {
         if (callId == null) {
-            log.info("Rejected {} from {}: missing callId", type, phoneNumber);
+            reject(phoneNumber, SocketErrorCode.MISSING_CALL_ID, null, type);
             return null;
         }
         Optional<CallState> call = callRegistry.get(callId);
         if (call.isEmpty() || !call.get().hasParticipant(phoneNumber)) {
-            log.info("Rejected {} from {} for call {}: call not found or not a participant", type, phoneNumber, callId);
+            // one code for both: a non-participant must not learn whether a callId exists
+            reject(phoneNumber, SocketErrorCode.CALL_NOT_FOUND, callId, type);
             return null;
         }
         return call.get();
+    }
+
+    private void reject(String phoneNumber, SocketErrorCode code, String callId, MessageType type) {
+        log.info("Rejected {} from {} for call {}: {}", type, phoneNumber, callId, code);
+        messenger.sendError(phoneNumber, code, null, callId);
     }
 }

@@ -213,12 +213,14 @@ await test('GET /messages/{peer} with no token (negative)', async () => {
   return check(r.status === 401, brief(r));
 });
 
-await test('GET /presence/{phone}', async () => {
-  const r = await http('GET', `/presence/${encodeURIComponent(B.phoneNumber)}`, { token: A.token });
+await test('GET /presence/{phone} is limited to your own contacts', async () => {
+  const r = await http('GET', `/presence/${encodeURIComponent(B.phoneNumber)}`, { token: A.token }); // B is A's contact
+  const self = await http('GET', `/presence/${encodeURIComponent(A.phoneNumber)}`, { token: A.token });
+  const nonContact = await http('GET', `/presence/${encodeURIComponent(A.phoneNumber)}`, { token: C.token });
   const stranger = await http('GET', `/presence/${encodeURIComponent('+910000000000')}`, { token: A.token });
-  return check(r.status === 200 && r.json?.online === false && 'lastSeenAt' in (r.json ?? {}),
-    `${brief(r)}; unregistered number -> ${stranger.status} online=${stranger.json?.online}`,
-    'Any authenticated user can read the presence of any phone number, contact or not, registered or not (privacy gap)');
+  return check(r.status === 200 && r.json?.online === false && 'lastSeenAt' in (r.json ?? {})
+      && self.status === 200 && nonContact.status === 403 && stranger.status === 403,
+    `contact -> ${brief(r)}; self -> ${self.status}; registered non-contact -> ${nonContact.status}; unregistered -> ${stranger.status}`);
 });
 
 await test('Unhandled errors are not masked as 401', async () => {
