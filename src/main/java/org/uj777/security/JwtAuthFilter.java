@@ -6,6 +6,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
@@ -14,6 +15,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import java.io.IOException;
 import java.util.List;
 
+@Slf4j
 @Component
 @RequiredArgsConstructor
 public class JwtAuthFilter extends OncePerRequestFilter {
@@ -23,8 +25,8 @@ public class JwtAuthFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
+        // never log the header itself: it is a bearer token, and anyone who can read the logs could replay it
         String header = request.getHeader("Authorization");
-        System.out.println("JwtAuthFilter — raw Authorization header: [" + header + "]");
 
         if (header != null && header.startsWith("Bearer ")) {
             String token = header.substring(7);
@@ -33,12 +35,10 @@ public class JwtAuthFilter extends OncePerRequestFilter {
                 String phoneNumber = claims.getSubject();
                 var auth = new UsernamePasswordAuthenticationToken(phoneNumber, null, List.of());
                 SecurityContextHolder.getContext().setAuthentication(auth);
-                System.out.println("JwtAuthFilter — authentication set for: " + phoneNumber);
+                log.debug("Authenticated {} {} as {}", request.getMethod(), request.getRequestURI(), phoneNumber);
             } else {
-                System.out.println("JwtAuthFilter — token present but failed validation");
+                log.debug("Bearer token on {} {} failed validation", request.getMethod(), request.getRequestURI());
             }
-        } else {
-            System.out.println("JwtAuthFilter — no valid Bearer header found, skipping auth");
         }
         filterChain.doFilter(request, response);
     }

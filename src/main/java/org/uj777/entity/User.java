@@ -25,7 +25,8 @@ public class User {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(name = "phone_number", unique = true, nullable = false, length = 15)
+    // 16 = optional "+" plus the 15-digit E.164 maximum; must agree with the RegisterUserRequest regex
+    @Column(name = "phone_number", unique = true, nullable = false, length = 16)
     private String phoneNumber;
 
     @Column(unique = true, length = 100)

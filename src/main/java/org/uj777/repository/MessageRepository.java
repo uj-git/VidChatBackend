@@ -1,16 +1,26 @@
 package org.uj777.repository;
 
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.mongodb.repository.Aggregation;
 import org.springframework.data.mongodb.repository.MongoRepository;
+import org.springframework.data.mongodb.repository.Query;
+import org.uj777.entity.DeliveryStatus;
 import org.uj777.entity.Message;
 import org.uj777.repository.projection.ConversationSummary;
 
+import java.time.Instant;
 import java.util.List;
 
 public interface MessageRepository extends MongoRepository<Message, String> {
-    List<Message> findBySenderPhoneNumberAndRecipientPhoneNumberOrSenderPhoneNumberAndRecipientPhoneNumberOrderBySentAtAsc(
-            String senderA, String recipientA, String senderB, String recipientB
-    );
+
+    @Query("{ $or: [ { senderPhoneNumber: ?0, recipientPhoneNumber: ?1 }, { senderPhoneNumber: ?1, recipientPhoneNumber: ?0 } ] }")
+    List<Message> findConversation(String selfPhoneNumber, String peerPhoneNumber, Pageable pageable);
+
+    @Query("{ $or: [ { senderPhoneNumber: ?0, recipientPhoneNumber: ?1 }, { senderPhoneNumber: ?1, recipientPhoneNumber: ?0 } ],"
+            + " sentAt: { $gt: ?2 } }")
+    List<Message> findConversationSince(String selfPhoneNumber, String peerPhoneNumber, Instant since, Pageable pageable);
+
+    List<Message> findByRecipientPhoneNumberAndStatusOrderBySentAtAsc(String recipientPhoneNumber, DeliveryStatus status);
 
     // One bucket per peer, computed in Mongo rather than by loading every message into the JVM.
     // Scoped by the $match: only messages where ?0 is the sender or the recipient are ever considered.

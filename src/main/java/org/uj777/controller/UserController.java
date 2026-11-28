@@ -35,4 +35,11 @@ public class UserController {
         userService.updateDeviceToken(authentication.getName(), request.deviceToken());
         return ResponseEntity.noContent().build();
     }
+
+    // the client calls this on logout so the device stops receiving pushes for an account no longer signed in on it
+    @DeleteMapping("/me/device-token")
+    public ResponseEntity<Void> clearDeviceToken(Authentication authentication) {
+        userService.clearDeviceToken(authentication.getName());
+        return ResponseEntity.noContent().build();
+    }
 }

@@ -2,6 +2,7 @@ package org.uj777.service.impl;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.uj777.dto.contact.AddContactRequest;
 import org.uj777.dto.contact.ContactResponse;
 import org.uj777.entity.Contact;
@@ -12,7 +13,10 @@ import org.uj777.service.ContactService;
 
 import java.util.List;
 
+// Contact.owner/contactUser are LAZY (see Decisions.md), so every method that touches them must run inside a
+// transaction. Open-session-in-view is disabled, so the request no longer holds a session open for them.
 @Service
+@Transactional
 @RequiredArgsConstructor
 public class ContactServiceImpl implements ContactService {
 
@@ -46,6 +50,7 @@ public class ContactServiceImpl implements ContactService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public List<ContactResponse> getContacts(String ownerPhoneNumber) {
         User owner = userRepository.findByPhoneNumber(ownerPhoneNumber)
                 .orElseThrow(() -> new IllegalArgumentException("Owner not found"));
@@ -73,6 +78,17 @@ public class ContactServiceImpl implements ContactService {
         Contact contact = findOwnedContactOrThrow(ownerPhoneNumber, contactId);
         contact.setBlocked(!contact.getBlocked());
         return toResponse(contactRepository.save(contact));
+    }
+
+    @Override
+    public boolean isContact(String ownerPhoneNumber, String otherPhoneNumber) {
+        return contactRepository.existsByOwner_PhoneNumberAndContactUser_PhoneNumber(ownerPhoneNumber, otherPhoneNumber);
+    }
+
+    @Override
+    public boolean isBlockedBy(String blockerPhoneNumber, String otherPhoneNumber) {
+        return contactRepository.existsByOwner_PhoneNumberAndContactUser_PhoneNumberAndBlockedTrue(
+                blockerPhoneNumber, otherPhoneNumber);
     }
 
     private Contact findOwnedContactOrThrow(String ownerPhoneNumber, Long contactId) {

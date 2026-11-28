@@ -12,5 +12,6 @@ public enum MessageType {
     OFFER,
     ANSWER,
     ICE_CANDIDATE,
-    CALL_END
+    CALL_END,
+    ERROR
 }

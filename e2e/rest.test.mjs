@@ -1,5 +1,5 @@
 // REST end-to-end suite: auth, profile, device token, contacts, messages, presence, ICE servers.
-import { http, registerAndLogin, uniquePhone, RUN_ID, createRecorder, pass, fail, partial, check } from './lib.mjs';
+import { http, registerAndLogin, uniquePhone, RUN_ID, createRecorder, pass, fail, check } from './lib.mjs';
 
 const { test, save } = createRecorder('rest');
 const brief = (r) => `${r.status} ${r.text.slice(0, 160)}`;
@@ -54,7 +54,8 @@ await test('Register with 16-char phone (+ and 15 digits) (edge)', async () => {
   const r = await http('POST', '/auth/register', { body: { phoneNumber: phone, username: 'long_' + RUN_ID, password: 'Passw0rd!e2e' } });
   if (r.status === 201) return pass(`${phone} (${phone.length} chars) -> 201`);
   if (r.status === 400) return pass(`${phone} -> ${brief(r)}`, 'Rejected cleanly');
-  return fail(`${phone} (${phone.length} chars) -> ${brief(r)}`, 'Validation regex allows 16 chars but DB column is varchar(15): DB error surfaces as an unhandled 500');
+  return fail(`${phone} (${phone.length} chars) -> ${brief(r)}`,
+    'Validation regex allows 16 chars but DB column is varchar(15). The DB exception is unhandled, and because /error is not permitted in SecurityConfig the client sees 401 Unauthorized instead of a 400/500');
 });
 
 await test('Concurrent duplicate register (race)', async () => {
@@ -62,9 +63,10 @@ await test('Concurrent duplicate register (race)', async () => {
   const rs = await Promise.all([1, 2, 3].map(() => http('POST', '/auth/register', { body })));
   const statuses = rs.map((r) => r.status).sort();
   const created = statuses.filter((s) => s === 201).length;
-  if (created === 1 && statuses.every((s) => s === 201 || s === 400)) return pass(`statuses ${statuses.join(',')}`);
-  return partial(`3 parallel identical registers -> statuses ${statuses.join(',')}`,
-    'Check-then-insert race: the unique constraint stops duplicates, but the loser gets a 500 (DataIntegrityViolationException not mapped) instead of 400');
+  // losers get 400 (lost at the existsBy check) or 409 (lost at the DB unique constraint); never 401/500
+  if (created === 1 && statuses.every((s) => s === 201 || s === 400 || s === 409)) return pass(`statuses ${statuses.join(',')}`);
+  return fail(`3 parallel identical registers -> statuses ${statuses.join(',')}`,
+    'Exactly one 201 expected, losers 400/409');
 });
 
 // ---------- Auth guard ----------
@@ -111,8 +113,11 @@ await test('PUT /users/me validation (negative)', async () => {
 await test('PUT /users/me/device-token', async () => {
   const ok = await http('PUT', '/users/me/device-token', { token: B.token, body: { deviceToken: 'e2e-fake-fcm-token' } });
   const blank = await http('PUT', '/users/me/device-token', { token: B.token, body: { deviceToken: '' } });
-  return check(ok.status === 204 && blank.status === 400, `valid -> ${ok.status}; blank -> ${blank.status}`,
-    'Token is write-only via API; push delivery itself is a console stub (see server log for [PUSH-STUB])');
+  const cleared = await http('DELETE', '/users/me/device-token', { token: B.token });
+  const unauth = await http('DELETE', '/users/me/device-token');
+  return check(ok.status === 204 && blank.status === 400 && cleared.status === 204 && unauth.status === 401,
+    `valid -> ${ok.status}; blank -> ${blank.status}; DELETE (logout) -> ${cleared.status}; DELETE without token -> ${unauth.status}`,
+    'Without FIREBASE_CREDENTIALS_PATH pushes are logged as [PUSH-STUB], not sent');
 });
 
 // ---------- Contacts ----------
@@ -195,26 +200,49 @@ await test('GET /messages/{peer} (empty conversation)', async () => {
   return check(r.status === 200 && Array.isArray(r.json), brief(r), 'Populated history is verified in the WS suite');
 });
 
+await test('GET /messages/{peer} pagination params are validated', async () => {
+  const peer = encodeURIComponent(B.phoneNumber);
+  const ok = await http('GET', `/messages/${peer}?page=0&size=10&since=2020-01-01T00:00:00Z`, { token: A.token });
+  const badSize = await http('GET', `/messages/${peer}?size=0`, { token: A.token });
+  const tooBig = await http('GET', `/messages/${peer}?size=5000`, { token: A.token });
+  const badSince = await http('GET', `/messages/${peer}?since=yesterday`, { token: A.token });
+  return check(ok.status === 200 && badSize.status === 400 && tooBig.status === 400 && badSince.status === 400,
+    `valid -> ${ok.status}; size=0 -> ${badSize.status}; size=5000 -> ${tooBig.status}; since=yesterday -> ${badSince.status}`,
+    'Paging over real data is covered in the WS suite');
+});
+
 await test('GET /messages/{peer} with no token (negative)', async () => {
   const r = await http('GET', `/messages/${encodeURIComponent(B.phoneNumber)}`);
   return check(r.status === 401, brief(r));
 });
 
-await test('GET /presence/{phone}', async () => {
-  const r = await http('GET', `/presence/${encodeURIComponent(B.phoneNumber)}`, { token: A.token });
+await test('GET /presence/{phone} is limited to your own contacts', async () => {
+  const r = await http('GET', `/presence/${encodeURIComponent(B.phoneNumber)}`, { token: A.token }); // B is A's contact
+  const self = await http('GET', `/presence/${encodeURIComponent(A.phoneNumber)}`, { token: A.token });
+  const nonContact = await http('GET', `/presence/${encodeURIComponent(A.phoneNumber)}`, { token: C.token });
   const stranger = await http('GET', `/presence/${encodeURIComponent('+910000000000')}`, { token: A.token });
-  return check(r.status === 200 && r.json?.online === false && 'lastSeenAt' in (r.json ?? {}),
-    `${brief(r)}; unregistered number -> ${stranger.status} online=${stranger.json?.online}`,
-    'Any authenticated user can read the presence of any phone number, contact or not, registered or not (privacy gap)');
+  return check(r.status === 200 && r.json?.online === false && 'lastSeenAt' in (r.json ?? {})
+      && self.status === 200 && nonContact.status === 403 && stranger.status === 403,
+    `contact -> ${brief(r)}; self -> ${self.status}; registered non-contact -> ${nonContact.status}; unregistered -> ${stranger.status}`);
+});
+
+await test('Unhandled errors are not masked as 401', async () => {
+  const err = await http('GET', '/error');
+  const missing = await http('GET', '/no-such-endpoint', { token: A.token });
+  const badJson = await fetch(`${process.env.BASE_URL ?? 'http://localhost:8080'}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{not json' });
+  return check(err.status !== 401 && missing.status === 404 && badJson.status === 400,
+    `GET /error -> ${err.status}; unknown path -> ${missing.status}; malformed JSON body -> ${badJson.status}`);
 });
 
 await test('GET /calls/ice-servers', async () => {
   const r = await http('GET', '/calls/ice-servers', { token: A.token });
   const urls = (r.json?.iceServers ?? []).flatMap((s) => s.urls ?? []);
   const unauth = await http('GET', '/calls/ice-servers');
-  return check(r.status === 200 && urls.some((u) => u.startsWith('stun:')) && unauth.status === 401,
-    `${r.status} urls=${JSON.stringify(urls)}; no token -> ${unauth.status}`,
-    'STUN only; TURN unconfigured (documented gap)');
+  const turn = (r.json?.iceServers ?? []).find((s) => (s.urls ?? []).some((u) => /^turns?:/.test(u)));
+  // with TURN_URLS + TURN_SECRET set the TURN entry must carry "<expiry>:<phone>" credentials; without them, STUN only
+  const turnOk = turn ? turn.username?.endsWith(`:${A.phoneNumber}`) && !!turn.credential && r.json.ttlSeconds > 0 : r.json?.ttlSeconds === null;
+  return check(r.status === 200 && urls.some((u) => u.startsWith('stun:')) && turnOk && unauth.status === 401,
+    `${r.status} urls=${JSON.stringify(urls)}; TURN ${turn ? `username=${turn.username}` : 'not configured'}; no token -> ${unauth.status}`);
 });
 
 save();

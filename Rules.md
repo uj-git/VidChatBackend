@@ -52,5 +52,10 @@ New domains (messages, calls, presence) should follow this same shape — e.g., 
 - Multi-line commit messages that explain **why**, not just what changed, matching the style already used in this repo's history.
 
 ## Testing
-- A **Postman collection** already exists (`VidChatBackend.postman_collection.json` + `VidChat_Local.postman_environment.json`) covering Auth, User, Contact — extend it with new requests as new endpoints are built, rather than creating a separate/parallel test method.
-- After building a feature, actually run the relevant request(s) and confirm the real response — don't mark something done based on "the code looks correct."
+- **Automated tests are the definition of done.** `mvn test` runs unit tests plus Testcontainers integration tests against real Postgres/Mongo/Redis (needs Docker). `e2e/run.sh` runs the black-box suite against a running server and must exit 0. Extend both when you build something; don't create a parallel test method.
+- The Postman collection was removed in favour of `e2e/` (it had no assertions). Don't reintroduce one as the test of record.
+- After building a feature, actually run the relevant request or connection and check the real response; don't mark something done because "the code looks correct".
+
+## Configuration and logging
+- Secrets come only from environment variables (see README). Never commit a credential or add a secret fallback default.
+- Log with SLF4J (Lombok `@Slf4j`), never `System.out`. Never log bearer tokens or other credentials. Verbose logging belongs in the `dev` profile.

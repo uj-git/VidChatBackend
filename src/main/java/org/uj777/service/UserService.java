@@ -8,5 +8,7 @@ public interface UserService {
     UserProfileResponse getProfile(String number);
     UserProfileResponse updateProfile(String phoneNumber, UpdateProfileRequest request);
     void updateDeviceToken(String phoneNumber, String deviceToken);
+    void clearDeviceToken(String phoneNumber);
+    boolean isRegistered(String phoneNumber);
 }
 
