@@ -3,6 +3,8 @@ package org.uj777.repository;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.uj777.entity.User;
 
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 
 public interface UserRepository extends JpaRepository<User, Long> {
@@ -12,4 +14,5 @@ public interface UserRepository extends JpaRepository<User, Long> {
     boolean existsByPhoneNumber(String phoneNumber);
     boolean existsByUsername(String username);
     boolean existsByEmail(String email);
+    List<User> findByPhoneNumberIn(Collection<String> phoneNumbers);
 }

@@ -2,6 +2,7 @@ package org.uj777.dto.message;
 
 public enum MessageType {
     CHAT,
+    SENT,
     TYPING,
     DELIVERED,
     SEEN,
