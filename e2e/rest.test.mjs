@@ -54,7 +54,8 @@ await test('Register with 16-char phone (+ and 15 digits) (edge)', async () => {
   const r = await http('POST', '/auth/register', { body: { phoneNumber: phone, username: 'long_' + RUN_ID, password: 'Passw0rd!e2e' } });
   if (r.status === 201) return pass(`${phone} (${phone.length} chars) -> 201`);
   if (r.status === 400) return pass(`${phone} -> ${brief(r)}`, 'Rejected cleanly');
-  return fail(`${phone} (${phone.length} chars) -> ${brief(r)}`, 'Validation regex allows 16 chars but DB column is varchar(15): DB error surfaces as an unhandled 500');
+  return fail(`${phone} (${phone.length} chars) -> ${brief(r)}`,
+    'Validation regex allows 16 chars but DB column is varchar(15). The DB exception is unhandled, and because /error is not permitted in SecurityConfig the client sees 401 Unauthorized instead of a 400/500');
 });
 
 await test('Concurrent duplicate register (race)', async () => {
@@ -64,7 +65,7 @@ await test('Concurrent duplicate register (race)', async () => {
   const created = statuses.filter((s) => s === 201).length;
   if (created === 1 && statuses.every((s) => s === 201 || s === 400)) return pass(`statuses ${statuses.join(',')}`);
   return partial(`3 parallel identical registers -> statuses ${statuses.join(',')}`,
-    'Check-then-insert race: the unique constraint stops duplicates, but the loser gets a 500 (DataIntegrityViolationException not mapped) instead of 400');
+    'Check-then-insert race: the unique constraint prevents a duplicate row, but the losers hit an unmapped DataIntegrityViolationException, which surfaces as 401 (via /error) instead of 400');
 });
 
 // ---------- Auth guard ----------

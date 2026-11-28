@@ -150,8 +150,9 @@ await test('Malformed frames do not kill the socket', async () => {
   a.send({ type: 'CHAT' }); // missing recipient
   a.send({ type: 'CHAT', recipientPhoneNumber: B.phoneNumber, payload: 'still alive' });
   const got = await b.waitFor(is('CHAT', { payload: 'still alive' }));
+  const aAlive = !a.closed;
   await a.close(); await b.close();
-  return check(!!got && !a.closed, `follow-up CHAT delivered=${!!got}`);
+  return check(!!got && aAlive, `follow-up CHAT delivered=${!!got}; sender socket still open=${aAlive}`);
 });
 
 await test('CHAT to a non-existent phone number', async () => {
@@ -217,6 +218,7 @@ await test('Reconnect: A connects twice, OLD socket closes -> A still reachable/
   b.send({ type: 'CHAT', recipientPhoneNumber: A.phoneNumber, payload: 'both open' });
   const toNew = await a2.waitFor(is('CHAT', { payload: 'both open' }), 1500);
   const toOld = await a1.waitFor(is('CHAT', { payload: 'both open' }), 300);
+  await b.waitFor(is('DELIVERED'), 800); // consume the ack for 'both open' so it can't be mistaken for the next one
 
   await a1.close();
   await sleep(SETTLE);
