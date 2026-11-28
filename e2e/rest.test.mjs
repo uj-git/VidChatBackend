@@ -1,5 +1,5 @@
 // REST end-to-end suite: auth, profile, device token, contacts, messages, presence, ICE servers.
-import { http, registerAndLogin, uniquePhone, RUN_ID, createRecorder, pass, fail, partial, check } from './lib.mjs';
+import { http, registerAndLogin, uniquePhone, RUN_ID, createRecorder, pass, fail, check } from './lib.mjs';
 
 const { test, save } = createRecorder('rest');
 const brief = (r) => `${r.status} ${r.text.slice(0, 160)}`;
@@ -63,9 +63,10 @@ await test('Concurrent duplicate register (race)', async () => {
   const rs = await Promise.all([1, 2, 3].map(() => http('POST', '/auth/register', { body })));
   const statuses = rs.map((r) => r.status).sort();
   const created = statuses.filter((s) => s === 201).length;
-  if (created === 1 && statuses.every((s) => s === 201 || s === 400)) return pass(`statuses ${statuses.join(',')}`);
-  return partial(`3 parallel identical registers -> statuses ${statuses.join(',')}`,
-    'Check-then-insert race: the unique constraint prevents a duplicate row, but the losers hit an unmapped DataIntegrityViolationException, which surfaces as 401 (via /error) instead of 400');
+  // losers get 400 (lost at the existsBy check) or 409 (lost at the DB unique constraint); never 401/500
+  if (created === 1 && statuses.every((s) => s === 201 || s === 400 || s === 409)) return pass(`statuses ${statuses.join(',')}`);
+  return fail(`3 parallel identical registers -> statuses ${statuses.join(',')}`,
+    'Exactly one 201 expected, losers 400/409');
 });
 
 // ---------- Auth guard ----------
@@ -207,6 +208,14 @@ await test('GET /presence/{phone}', async () => {
   return check(r.status === 200 && r.json?.online === false && 'lastSeenAt' in (r.json ?? {}),
     `${brief(r)}; unregistered number -> ${stranger.status} online=${stranger.json?.online}`,
     'Any authenticated user can read the presence of any phone number, contact or not, registered or not (privacy gap)');
+});
+
+await test('Unhandled errors are not masked as 401', async () => {
+  const err = await http('GET', '/error');
+  const missing = await http('GET', '/no-such-endpoint', { token: A.token });
+  const badJson = await fetch(`${process.env.BASE_URL ?? 'http://localhost:8080'}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{not json' });
+  return check(err.status !== 401 && missing.status === 404 && badJson.status === 400,
+    `GET /error -> ${err.status}; unknown path -> ${missing.status}; malformed JSON body -> ${badJson.status}`);
 });
 
 await test('GET /calls/ice-servers', async () => {
